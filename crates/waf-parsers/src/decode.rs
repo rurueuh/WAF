@@ -1,0 +1,303 @@
+use bumpalo::collections::Vec as BVec;
+use bumpalo::Bump;
+use memchr::{memchr, memchr2, memchr3};
+
+#[inline(always)]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn push_codepoint(out: &mut BVec<'_, u8>, cp: u32) {
+    match cp {
+        0x0000..=0x007F => out.push(cp as u8),
+        0x0080..=0x07FF => {
+            out.push(0xC0 | (cp >> 6) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        }
+        0x0800..=0xFFFF => {
+            out.push(0xE0 | (cp >> 12) as u8);
+            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        }
+        _ => {
+            out.push(0xF0 | (cp >> 18) as u8);
+            out.push(0x80 | ((cp >> 12) & 0x3F) as u8);
+            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
+            out.push(0x80 | (cp & 0x3F) as u8);
+        }
+    }
+}
+
+#[inline]
+fn decode_percent<'b>(input: &'b [u8], bump: &'b Bump, plus_as_space: bool) -> &'b [u8] {
+    let has_pct = memchr(b'%', input).is_some();
+    let has_plus = plus_as_space && memchr(b'+', input).is_some();
+    if !has_pct && !has_plus {
+        return input;
+    }
+    let n = input.len();
+    let mut out = BVec::with_capacity_in(n, bump);
+    let mut i = 0;
+    while i < n {
+        let c = input[i];
+        if c == b'%' {
+            if i + 2 < n {
+                if let (Some(h), Some(l)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+            if i + 5 < n && (input[i + 1] | 0x20) == b'u' {
+                if let (Some(a), Some(b1), Some(c1), Some(d)) = (
+                    hex_val(input[i + 2]),
+                    hex_val(input[i + 3]),
+                    hex_val(input[i + 4]),
+                    hex_val(input[i + 5]),
+                ) {
+                    let cp = ((a as u32) << 12)
+                        | ((b1 as u32) << 8)
+                        | ((c1 as u32) << 4)
+                        | (d as u32);
+                    push_codepoint(&mut out, cp);
+                    i += 6;
+                    continue;
+                }
+            }
+            out.push(c);
+            i += 1;
+        } else if plus_as_space && c == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out.into_bump_slice()
+}
+
+pub fn percent_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    decode_percent(input, bump, false)
+}
+
+pub fn form_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    decode_percent(input, bump, true)
+}
+
+pub fn percent_decode_twice<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    percent_decode(percent_decode(input, bump), bump)
+}
+
+pub fn html_entity_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if memchr(b'&', input).is_none() {
+        return input;
+    }
+    let n = input.len();
+    let mut out = BVec::with_capacity_in(n, bump);
+    let mut i = 0;
+    while i < n {
+        if input[i] != b'&' {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        let rest = &input[i..];
+        if let Some(semi) = memchr(b';', &rest[..rest.len().min(12)]) {
+            let entity = &rest[1..semi];
+            if let Some(cp) = named_entity(entity) {
+                push_codepoint(&mut out, cp);
+                i += semi + 1;
+                continue;
+            }
+            if entity.first() == Some(&b'#') {
+                if let Some(cp) = numeric_entity(&entity[1..]) {
+                    push_codepoint(&mut out, cp);
+                    i += semi + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(b'&');
+        i += 1;
+    }
+    out.into_bump_slice()
+}
+
+#[inline]
+fn numeric_entity(body: &[u8]) -> Option<u32> {
+    if body.is_empty() {
+        return None;
+    }
+    if (body[0] | 0x20) == b'x' {
+        let mut cp: u32 = 0;
+        for &b in &body[1..] {
+            cp = cp.checked_mul(16)?.checked_add(hex_val(b)? as u32)?;
+            if cp > 0x10FFFF {
+                return None;
+            }
+        }
+        if body.len() > 1 {
+            Some(cp)
+        } else {
+            None
+        }
+    } else {
+        let mut cp: u32 = 0;
+        for &b in body {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            cp = cp.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            if cp > 0x10FFFF {
+                return None;
+            }
+        }
+        Some(cp)
+    }
+}
+
+#[inline]
+fn named_entity(name: &[u8]) -> Option<u32> {
+    match name {
+        b"lt" => Some(0x3C),
+        b"gt" => Some(0x3E),
+        b"amp" => Some(0x26),
+        b"quot" => Some(0x22),
+        b"apos" => Some(0x27),
+        b"nbsp" => Some(0x20),
+        b"colon" => Some(0x3A),
+        b"lpar" => Some(0x28),
+        b"rpar" => Some(0x29),
+        b"sol" => Some(0x2F),
+        b"NewLine" => Some(0x0A),
+        b"Tab" => Some(0x09),
+        _ => None,
+    }
+}
+
+pub fn to_lower<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if !input.iter().any(|b| b.is_ascii_uppercase()) {
+        return input;
+    }
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    out.extend(input.iter().map(|b| b.to_ascii_lowercase()));
+    out.into_bump_slice()
+}
+
+pub fn remove_nulls<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if memchr(0, input).is_none() {
+        return input;
+    }
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    out.extend(input.iter().copied().filter(|&b| b != 0));
+    out.into_bump_slice()
+}
+
+pub fn compress_whitespace<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    let needs = input.windows(2).any(|w| is_space(w[0]) && is_space(w[1]))
+        || input.iter().any(|&b| is_space(b) && b != b' ');
+    if !needs {
+        return input;
+    }
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    let mut prev_space = false;
+    for &b in input {
+        if is_space(b) {
+            if !prev_space {
+                out.push(b' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(b);
+            prev_space = false;
+        }
+    }
+    out.into_bump_slice()
+}
+
+pub fn remove_whitespace<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if !input.iter().any(|&b| is_space(b)) {
+        return input;
+    }
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    out.extend(input.iter().copied().filter(|&b| !is_space(b)));
+    out.into_bump_slice()
+}
+
+pub fn strip_comments<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if memchr3(b'/', b'-', b'#', input).is_none() {
+        return input;
+    }
+    let n = input.len();
+    let mut out = BVec::with_capacity_in(n, bump);
+    let mut i = 0;
+    while i < n {
+        if i + 1 < n && input[i] == b'/' && input[i + 1] == b'*' {
+            let versioned = i + 2 < n && input[i + 2] == b'!';
+            if versioned {
+                i += 3;
+                while i < n && !(input[i] == b'*' && i + 1 < n && input[i + 1] == b'/') {
+                    out.push(input[i]);
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            i += 2;
+            while i + 1 < n && !(input[i] == b'*' && input[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            out.push(b' ');
+            continue;
+        }
+        if i + 1 < n && input[i] == b'-' && input[i + 1] == b'-' {
+            while i < n && input[i] != b'\n' {
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        if input[i] == b'#' {
+            while i < n && input[i] != b'\n' {
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out.into_bump_slice()
+}
+
+#[inline(always)]
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+pub fn contains_encoded_traversal(input: &[u8]) -> bool {
+    memchr2(b'%', b'\\', input).is_some() && {
+        let mut i = 0;
+        while i + 2 < input.len() {
+            if input[i] == b'%' {
+                match (
+                    input[i + 1].to_ascii_lowercase(),
+                    input[i + 2].to_ascii_lowercase(),
+                ) {
+                    (b'2', b'e') | (b'2', b'f') | (b'5', b'c') => return true,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+}

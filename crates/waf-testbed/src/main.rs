@@ -1,0 +1,64 @@
+mod attack;
+mod backend;
+mod sqltoy;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "waf-testbed",
+    version,
+    about = "Deliberately vulnerable backend and attack suite for exercising the WAF"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Backend {
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        listen: String,
+    },
+    Attack {
+        #[arg(long, default_value = "http://127.0.0.1:9000")]
+        direct: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        waf: String,
+        #[arg(long)]
+        verbose: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+
+    match cli.command {
+        Command::Backend { listen } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+            let addr = listen
+                .parse()
+                .with_context(|| format!("invalid listen address '{listen}'"))?;
+            runtime.block_on(backend::run(addr)).context("backend")?;
+        }
+        Command::Attack {
+            direct,
+            waf,
+            verbose,
+        } => {
+            runtime.block_on(attack::run(&direct, &waf, verbose));
+        }
+    }
+    Ok(())
+}

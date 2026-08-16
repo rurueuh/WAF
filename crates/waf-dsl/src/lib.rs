@@ -1,0 +1,140 @@
+pub mod ast;
+pub mod compiler;
+pub mod error;
+pub mod lexer;
+pub mod parser;
+
+pub use ast::{Expr, Rule, RuleSet};
+pub use compiler::{compile, compile_with};
+pub use error::DslError;
+
+pub fn parse(src: &str) -> Result<RuleSet, DslError> {
+    match parser::ruleset(src) {
+        Ok((rest, ruleset)) => {
+            let (rest, _) = lexer::ws(rest).unwrap_or((rest, ()));
+            if !rest.is_empty() {
+                let (line, column, snippet) = error::locate(src, rest);
+                return Err(DslError::Parse {
+                    line,
+                    column,
+                    message: "unexpected trailing input".to_string(),
+                    snippet,
+                });
+            }
+            Ok(ruleset)
+        }
+        Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
+            let (line, column, snippet) = error::locate(src, e.input);
+            Err(DslError::Parse {
+                line,
+                column,
+                message: "unexpected token".to_string(),
+                snippet,
+            })
+        }
+        Err(nom::Err::Incomplete(_)) => Err(DslError::Parse {
+            line: 0,
+            column: 0,
+            message: "unexpected end of input".to_string(),
+            snippet: String::new(),
+        }),
+    }
+}
+
+pub fn compile_str(src: &str) -> Result<waf_core::Program, DslError> {
+    let ruleset = parse(src)?;
+    compile(&ruleset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waf_core::bytes::Bytes;
+    use waf_core::{Decision, EngineConfig, ExecutionContext, Phase, RequestView};
+
+    const RULES: &str = r#"
+        rule "sqli-in-args" {
+            id 942100
+            phase uri
+            severity critical
+            msg "SQL injection in query arguments"
+            tags ["sqli", "owasp-a03"]
+            when sqli(url_decode(query)) or sqli(form_decode(body)) {
+                block
+                score 10
+            }
+        }
+
+        rule "xss-in-args" {
+            id 941100
+            severity high
+            when xss(url_decode(query)) {
+                block
+            }
+        }
+
+        rule "traversal-in-path" {
+            id 930100
+            severity high
+            when traversal(url_decode(path)) {
+                block
+            }
+        }
+
+        rule "suspicious-agent" {
+            phase headers
+            severity low
+            when lower(user_agent) contains "sqlmap" or lower(user_agent) contains "nikto" {
+                block
+            }
+        }
+    "#;
+
+    fn ctx(target: &str, ua: &str) -> ExecutionContext {
+        let req = RequestView::builder()
+            .method(Bytes::from_static(b"GET"))
+            .target(Bytes::copy_from_slice(target.as_bytes()))
+            .header(
+                Bytes::from_static(b"User-Agent"),
+                Bytes::copy_from_slice(ua.as_bytes()),
+            )
+            .build();
+        ExecutionContext::new(req, EngineConfig::default())
+    }
+
+    #[test]
+    fn parses_and_compiles() {
+        let program = compile_str(RULES).expect("compile");
+        assert_eq!(program.rules.len(), 4);
+        program.validate().expect("valid");
+    }
+
+    #[test]
+    fn detects_sqli() {
+        let program = compile_str(RULES).unwrap();
+        let v = program.evaluate(&ctx("/s?q=1%27%20OR%20%271%27%3D%271", "curl/8"));
+        assert_eq!(v.decision, Decision::Block);
+    }
+
+    #[test]
+    fn detects_scanner_agent() {
+        let program = compile_str(RULES).unwrap();
+        let v = program.execute(Phase::Headers, &ctx("/", "sqlmap/1.7"));
+        assert_eq!(v.decision, Decision::Block);
+    }
+
+    #[test]
+    fn allows_benign() {
+        let program = compile_str(RULES).unwrap();
+        let v = program.evaluate(&ctx("/search?q=hello%20world", "Mozilla/5.0"));
+        assert_eq!(v.decision, Decision::Allow);
+    }
+
+    #[test]
+    fn reports_parse_errors() {
+        assert!(matches!(
+            compile_str("rule \"x\" { when path contains }"),
+            Err(DslError::Parse { .. })
+        ));
+    }
+}

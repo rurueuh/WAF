@@ -1,0 +1,21 @@
+[package]
+name = "waf-dsl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Lexer, parser, AST and bytecode compiler for the WAF rule language"
+
+[dependencies]
+thiserror.workspace = true
+nom.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+bytes.workspace = true
+waf-core.workspace = true
+waf-parsers.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

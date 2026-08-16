@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/waf-core",
+    "crates/waf-dsl",
+    "crates/waf-parsers",
+    "crates/waf-proxy",
+    "crates/waf-cli",
+    "crates/waf-testbed",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/rurueuh/WAF"
+authors = ["WAF Engine Contributors"]
+
+[workspace.dependencies]
+bytes = "1.7"
+thiserror = "2"
+regex = "1.10"
+aho-corasick = "1.1"
+memchr = "2.7"
+bumpalo = { version = "3.16", features = ["collections"] }
+nom = "7.1"
+smallvec = { version = "1.13", features = ["union", "const_generics"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
+hyper = { version = "1.4", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1.7", features = ["tokio", "server", "server-auto", "client", "client-legacy", "http1", "http2"] }
+http-body-util = "0.1"
+http = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.5", features = ["derive"] }
+anyhow = "1"
+
+waf-core = { path = "crates/waf-core", version = "0.1.0" }
+waf-dsl = { path = "crates/waf-dsl", version = "0.1.0" }
+waf-parsers = { path = "crates/waf-parsers", version = "0.1.0" }
+waf-proxy = { path = "crates/waf-proxy", version = "0.1.0" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"

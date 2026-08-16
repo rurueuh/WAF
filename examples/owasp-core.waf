@@ -1,0 +1,124 @@
+# WAF engine - example core ruleset
+# Syntax: rule "<name>" { <metadata> when <expr> { <actions> } }
+
+rule "sqli-query" {
+    id 942100
+    phase uri
+    severity critical
+    msg "SQL injection detected in query arguments"
+    tags ["sqli", "owasp-a03", "attack-sqli"]
+    when sqli(url_decode(query)) {
+        block
+        score 10
+    }
+}
+
+rule "sqli-body" {
+    id 942101
+    phase body
+    severity critical
+    msg "SQL injection detected in request body"
+    tags ["sqli", "owasp-a03", "attack-sqli"]
+    when sqli(form_decode(body)) {
+        block
+        score 10
+    }
+}
+
+rule "xss-query" {
+    id 941100
+    phase uri
+    severity critical
+    msg "Cross-site scripting detected in query arguments"
+    tags ["xss", "owasp-a03"]
+    when xss(html_decode(url_decode(query))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-body" {
+    id 941101
+    phase body
+    severity critical
+    msg "Cross-site scripting detected in request body"
+    tags ["xss", "owasp-a03"]
+    when xss(html_decode(form_decode(body))) {
+        block
+        score 10
+    }
+}
+
+rule "path-traversal" {
+    id 930100
+    severity high
+    msg "Path traversal attempt in request path"
+    tags ["lfi", "owasp-a01"]
+    when traversal(url_decode2(normalize_path(path))) or traversal(url_decode2(query)) {
+        block
+        score 8
+    }
+}
+
+rule "scanner-user-agent" {
+    id 913100
+    phase headers
+    severity high
+    msg "Known security scanner in User-Agent"
+    tags ["reputation", "scanner"]
+    when any_of(lower(user_agent), ["sqlmap", "nikto", "nmap", "masscan", "acunetix", "nessus", "dirbuster", "wpscan", "havij", "netsparker"]) {
+        block
+    }
+}
+
+rule "shell-injection" {
+    id 932100
+    severity critical
+    msg "OS command injection pattern in query"
+    tags ["rce", "owasp-a03"]
+    when lower(url_decode(query)) matches /[;|&]\s*(cat|ls|id|whoami|curl|wget|nc|bash|sh)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "dangerous-method" {
+    id 911100
+    phase uri
+    severity medium
+    msg "Disallowed HTTP method"
+    when method == "TRACE" or method == "TRACK" or method == "CONNECT" {
+        block
+    }
+}
+
+rule "oversized-body" {
+    id 920100
+    phase headers
+    severity low
+    msg "Declared content-length is abnormally large"
+    when content_length > 20000000 {
+        block
+    }
+}
+
+rule "suspicious-uri-length" {
+    id 920200
+    phase uri
+    severity low
+    msg "Unusually long request URI"
+    when len(uri) > 4096 {
+        score 3
+    }
+}
+
+rule "admin-probe" {
+    id 913200
+    phase uri
+    severity low
+    msg "Access to sensitive administrative path"
+    tags ["reputation"]
+    when path startswith "/wp-admin" or path startswith "/.git" or path startswith "/.env" {
+        score 5
+    }
+}

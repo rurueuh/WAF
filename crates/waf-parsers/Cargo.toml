@@ -1,0 +1,18 @@
+[package]
+name = "waf-parsers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Non-allocating decoders and AST-based semantic attack detectors (SQLi/XSS/Path Traversal)"
+
+[dependencies]
+bumpalo.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

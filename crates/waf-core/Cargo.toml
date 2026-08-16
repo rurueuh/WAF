@@ -1,0 +1,22 @@
+[package]
+name = "waf-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Execution context, zero-copy HTTP abstractions, memory arenas and the bytecode virtual machine"
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+memchr.workspace = true
+bumpalo.workspace = true
+smallvec.workspace = true
+waf-parsers.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
