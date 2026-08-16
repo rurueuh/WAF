@@ -1,4 +1,5 @@
 use crate::Detection;
+use memchr::memchr;
 
 const MAX_TOKENS: usize = 512;
 const KW_BUF: usize = 24;
@@ -63,12 +64,57 @@ impl TokenStream {
     }
 }
 
+pub mod signals {
+    pub const UNION: u16 = 1 << 0;
+    pub const TAUTOLOGY: u16 = 1 << 1;
+    pub const STACKED: u16 = 1 << 2;
+    pub const FUNCTION: u16 = 1 << 3;
+    pub const COMMENT: u16 = 1 << 4;
+    pub const TIMING: u16 = 1 << 5;
+    pub const OUTFILE: u16 = 1 << 6;
+    pub const QUERY: u16 = 1 << 7;
+    pub const ALL: u16 = 0xFFFF;
+}
+
+pub fn signal_mask(name: &[u8]) -> Option<u16> {
+    Some(match name {
+        b"union" => signals::UNION,
+        b"tautology" => signals::TAUTOLOGY,
+        b"stacked" => signals::STACKED,
+        b"function" | b"func" => signals::FUNCTION,
+        b"comment" => signals::COMMENT,
+        b"timing" | b"time" => signals::TIMING,
+        b"outfile" => signals::OUTFILE,
+        b"query" | b"select" => signals::QUERY,
+        b"all" => signals::ALL,
+        _ => return None,
+    })
+}
+
 pub fn detect(input: &[u8]) -> Detection {
+    detect_masked(input, signals::ALL)
+}
+
+pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
     let mut best = Detection::NONE;
+    let mut ts = TokenStream {
+        buf: [EMPTY; MAX_TOKENS],
+        len: 0,
+        truncated: false,
+    };
+    let has_backslash = memchr(b'\\', input).is_some();
     for initial in [None, Some(b'\''), Some(b'"')] {
+        if let Some(q) = initial {
+            if memchr(q, input).is_none() {
+                continue;
+            }
+        }
         for backslash_escapes in [true, false] {
-            let ts = tokenize(input, initial, backslash_escapes);
-            let d = score(input, &ts, initial.is_some());
+            if !backslash_escapes && !has_backslash {
+                continue;
+            }
+            tokenize_into(&mut ts, input, initial, backslash_escapes);
+            let d = score(input, &ts, initial.is_some(), mask);
             if d.confidence > best.confidence {
                 best = d;
             }
@@ -77,12 +123,29 @@ pub fn detect(input: &[u8]) -> Detection {
     best
 }
 
-fn tokenize(input: &[u8], initial: Option<u8>, backslash_escapes: bool) -> TokenStream {
+#[cfg(test)]
+pub(crate) fn detect_all_passes(input: &[u8]) -> Detection {
+    let mut best = Detection::NONE;
     let mut ts = TokenStream {
         buf: [EMPTY; MAX_TOKENS],
         len: 0,
         truncated: false,
     };
+    for initial in [None, Some(b'\''), Some(b'"')] {
+        for backslash_escapes in [true, false] {
+            tokenize_into(&mut ts, input, initial, backslash_escapes);
+            let d = score(input, &ts, initial.is_some(), signals::ALL);
+            if d.confidence > best.confidence {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backslash_escapes: bool) {
+    ts.len = 0;
+    ts.truncated = false;
     let n = input.len();
     let mut i = 0;
     if let Some(q) = initial {
@@ -124,6 +187,7 @@ fn tokenize(input: &[u8], initial: Option<u8>, backslash_escapes: bool) -> Token
                     }
                     i += 1;
                 }
+                i = i.min(n);
                 ts.push(Tk::Str, start, i);
             }
             b'`' => {
@@ -250,7 +314,6 @@ fn tokenize(input: &[u8], initial: Option<u8>, backslash_escapes: bool) -> Token
             }
         }
     }
-    ts
 }
 
 fn classify_word(word: &[u8], followed_by_paren: bool) -> Tk {
@@ -375,7 +438,7 @@ fn token_is_hard_danger_fn(input: &[u8], t: &Token) -> bool {
     is_hard_danger_fn(&buf[..s.len()])
 }
 
-fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
+fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detection {
     let toks = ts.kinds();
     if toks.is_empty() {
         return Detection::NONE;
@@ -388,12 +451,13 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
     let mut has_comment = false;
     let mut has_versioned = false;
 
-    let structured = has_hard_sql_structure(input, toks, broke_out);
+    let stacked = stacked_query(input, toks);
+    let structured = has_hard_sql_structure(input, toks, broke_out, stacked);
 
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
-            Tk::Union => {
-                if union_reaches_select(input, toks, idx) {
+            Tk::Union if mask & signals::UNION != 0 => {
+                if union_select_adjacent(input, toks, idx) {
                     confidence += 75;
                     signature = "sqli/union-select";
                 } else if structured {
@@ -401,8 +465,8 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
                     signature = "sqli/union";
                 }
             }
-            Tk::DangerFn => {
-                if structured || token_is_hard_danger_fn(input, t) {
+            Tk::DangerFn if mask & signals::FUNCTION != 0 => {
+                if structured || hard_danger_call(input, toks, idx) {
                     confidence += 65;
                     signature = "sqli/dangerous-function";
                 }
@@ -419,14 +483,16 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
                 } else if slice_eq_ic(input, t, b"from") {
                     has_from = true;
                 } else if slice_eq_ic(input, t, b"outfile") || slice_eq_ic(input, t, b"dumpfile") {
-                    confidence += 70;
-                    signature = "sqli/into-outfile";
-                } else if slice_eq_ic(input, t, b"waitfor") {
+                    if mask & signals::OUTFILE != 0 {
+                        confidence += 70;
+                        signature = "sqli/into-outfile";
+                    }
+                } else if slice_eq_ic(input, t, b"waitfor") && mask & signals::TIMING != 0 {
                     confidence += 55;
                     signature = "sqli/time-based";
                 }
             }
-            Tk::Logic => {
+            Tk::Logic if mask & signals::TAUTOLOGY != 0 => {
                 if let Some(taut) = tautology_after(input, toks, idx, broke_out, structured) {
                     confidence += taut;
                     if taut >= 45 {
@@ -438,25 +504,39 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
         }
     }
 
-    if stacked_query(input, toks) {
+    if mask & signals::STACKED != 0 && stacked {
         confidence += 60;
         signature = "sqli/stacked-query";
     }
-    if let Some(taut) = head_tautology(input, toks) {
-        confidence += taut;
-        signature = "sqli/tautology";
+    if mask & signals::TAUTOLOGY != 0 {
+        if let Some(taut) = head_tautology(input, toks, structured) {
+            confidence += taut;
+            signature = "sqli/tautology";
+        }
     }
-    if has_select && has_from && select_has_sql_projection(input, toks) {
+    if mask & signals::QUERY != 0
+        && has_select
+        && has_from
+        && select_has_sql_projection(input, toks)
+    {
         confidence += 30;
     }
-    if has_versioned {
+    if mask & signals::COMMENT != 0 && has_versioned {
         confidence += 50;
         signature = "sqli/versioned-comment";
     }
-    if has_comment && line_comment_to_segment_end(input, toks) && structured {
+    if mask & signals::COMMENT != 0
+        && has_comment
+        && line_comment_to_segment_end(input, toks)
+        && structured
+    {
         confidence += 35;
     }
-    if broke_out && unbalanced_quote(input) && or_truthy_head(input, toks) {
+    if mask & signals::TAUTOLOGY != 0
+        && broke_out
+        && unbalanced_quote(input)
+        && or_truthy_head(input, toks)
+    {
         confidence += 55;
         signature = "sqli/tautology";
     }
@@ -471,23 +551,20 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
     }
 }
 
-fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool) -> bool {
-    if breakout_is_structural(input, toks, broke_out) {
-        return true;
-    }
-    if stacked_query(input, toks) {
+fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool, stacked: bool) -> bool {
+    if stacked || breakout_is_structural(input, toks, broke_out) {
         return true;
     }
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
             Tk::VersionedComment => return true,
             Tk::Union => {
-                if union_reaches_select(input, toks, idx) {
+                if union_select_adjacent(input, toks, idx) {
                     return true;
                 }
             }
             Tk::DangerFn => {
-                if token_is_hard_danger_fn(input, t) {
+                if hard_danger_call(input, toks, idx) {
                     return true;
                 }
             }
@@ -509,7 +586,7 @@ fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool) -> bool
             _ => {}
         }
     }
-    select_has_sql_projection(input, toks) && has_keyword(input, toks, b"from")
+    false
 }
 
 fn breakout_is_structural(input: &[u8], toks: &[Token], broke_out: bool) -> bool {
@@ -525,15 +602,50 @@ fn breakout_is_structural(input: &[u8], toks: &[Token], broke_out: bool) -> bool
     )
 }
 
-fn has_keyword(input: &[u8], toks: &[Token], kw: &[u8]) -> bool {
-    toks.iter()
-        .any(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, kw))
+fn union_select_adjacent(input: &[u8], toks: &[Token], union_idx: usize) -> bool {
+    for (k, t) in toks.iter().enumerate().skip(union_idx + 1) {
+        match t.kind {
+            Tk::Comment | Tk::VersionedComment | Tk::LParen => continue,
+            Tk::Word if slice_eq_ic(input, t, b"all") || slice_eq_ic(input, t, b"distinct") => {
+                continue
+            }
+            Tk::Keyword if slice_eq_ic(input, t, b"select") => {
+                return select_has_sql_projection(input, &toks[k..])
+                    || follows_with_keyword(input, toks, k + 1, b"from");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
-fn union_reaches_select(input: &[u8], toks: &[Token], union_idx: usize) -> bool {
-    toks[union_idx + 1..]
-        .iter()
-        .any(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, b"select"))
+fn hard_danger_call(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    if idx == 0 || !token_is_hard_danger_fn(input, &toks[idx]) {
+        return false;
+    }
+    let prev = toks[idx - 1];
+    match prev.kind {
+        Tk::Logic | Tk::Op => literal_operand_before(toks, idx - 1),
+        Tk::Semi => true,
+        Tk::Cmp => matches!(
+            input.get(prev.start as usize),
+            Some(b'=') | Some(b'<') | Some(b'>') | Some(b'!')
+        ),
+        Tk::Keyword => !slice_eq_ic(input, &prev, b"delay"),
+        _ => false,
+    }
+}
+
+fn literal_operand_before(toks: &[Token], mut j: usize) -> bool {
+    while j > 0 {
+        j -= 1;
+        match toks[j].kind {
+            Tk::LParen | Tk::RParen | Tk::Comment | Tk::VersionedComment => continue,
+            Tk::Num | Tk::Str | Tk::Var => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn is_statement_keyword(input: &[u8], t: &Token) -> bool {
@@ -566,7 +678,7 @@ fn stacked_query(input: &[u8], toks: &[Token]) -> bool {
         };
         let head = toks[k];
         if head.kind == Tk::DangerFn {
-            if token_is_hard_danger_fn(input, &head) {
+            if hard_danger_call(input, toks, k) {
                 return true;
             }
             continue;
@@ -574,12 +686,62 @@ fn stacked_query(input: &[u8], toks: &[Token]) -> bool {
         if head.kind != Tk::Keyword || !is_statement_keyword(input, &head) {
             continue;
         }
-        match next_index(toks, k) {
-            Some(j) if toks[j].kind == Tk::LParen => continue,
-            _ => return true,
+        if statement_is_sql_shaped(input, toks, k) {
+            return true;
         }
     }
     false
+}
+
+fn statement_end(toks: &[Token], kw: usize) -> usize {
+    match toks[kw..].iter().position(|t| t.kind == Tk::Semi) {
+        Some(p) => kw + p,
+        None => toks.len(),
+    }
+}
+
+fn statement_is_sql_shaped(input: &[u8], toks: &[Token], kw: usize) -> bool {
+    let toks = &toks[..statement_end(toks, kw)];
+    let Some(j) = next_index(toks, kw) else {
+        return false;
+    };
+    let next = toks[j];
+    if next.kind == Tk::LParen {
+        return false;
+    }
+    if slice_eq_ic(input, &toks[kw], b"select") {
+        return select_has_sql_projection(input, &toks[kw..])
+            || follows_with_keyword(input, toks, j, b"from");
+    }
+    if slice_eq_ic(input, &toks[kw], b"delete") {
+        return next.kind == Tk::Keyword && slice_eq_ic(input, &next, b"from");
+    }
+    if slice_eq_ic(input, &toks[kw], b"insert") {
+        return next.kind == Tk::Keyword && slice_eq_ic(input, &next, b"into");
+    }
+    if slice_eq_ic(input, &toks[kw], b"update") {
+        return follows_with_keyword(input, toks, j, b"set");
+    }
+    if slice_eq_ic(input, &toks[kw], b"drop")
+        || slice_eq_ic(input, &toks[kw], b"create")
+        || slice_eq_ic(input, &toks[kw], b"alter")
+    {
+        return next.kind == Tk::Keyword
+            && (slice_eq_ic(input, &next, b"table")
+                || slice_eq_ic(input, &next, b"database")
+                || slice_eq_ic(input, &next, b"schema")
+                || slice_eq_ic(input, &next, b"procedure"));
+    }
+    if slice_eq_ic(input, &toks[kw], b"declare") {
+        return next.kind == Tk::Var;
+    }
+    matches!(next.kind, Tk::Word | Tk::Var | Tk::Str | Tk::Keyword)
+}
+
+fn follows_with_keyword(input: &[u8], toks: &[Token], from: usize, kw: &[u8]) -> bool {
+    toks[from..]
+        .iter()
+        .any(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, kw))
 }
 
 fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
@@ -602,7 +764,7 @@ fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
     false
 }
 
-fn head_tautology(input: &[u8], toks: &[Token]) -> Option<u32> {
+fn head_tautology(input: &[u8], toks: &[Token], structured: bool) -> Option<u32> {
     let a = toks
         .iter()
         .position(|t| !matches!(t.kind, Tk::Comment | Tk::VersionedComment | Tk::LParen))?;
@@ -621,6 +783,11 @@ fn head_tautology(input: &[u8], toks: &[Token]) -> Option<u32> {
         return None;
     }
     if next_meaningful(toks, c).is_some() {
+        return None;
+    }
+    if !structured
+        && !(matches!(ta.kind, Tk::Num | Tk::Str) && matches!(tc.kind, Tk::Num | Tk::Str))
+    {
         return None;
     }
     Some(55)
@@ -642,19 +809,19 @@ fn tautology_after(
         if let Some(s) = breakout_operand_score(input, &ta, broke_out) {
             return Some(s);
         }
-        return truthy_operand_score(input, &ta, logic_idx);
+        return truthy_operand_score(input, &ta, structured);
     };
     let tb = toks[b];
     if tb.kind != Tk::Cmp {
         if let Some(s) = breakout_operand_score(input, &ta, broke_out) {
             return Some(s);
         }
-        return Some(20);
+        return structured.then_some(20);
     }
     let c = next_meaningful(toks, b)?;
     let tc = toks[c];
     if !is_operand(tc.kind) {
-        return Some(25);
+        return structured.then_some(25);
     }
     if is_equality_cmp(input, &tb) && operands_always_equal(input, &ta, &tc) {
         if structured || next_meaningful(toks, c).is_none() {
@@ -663,19 +830,18 @@ fn tautology_after(
             Some(25)
         }
     } else {
-        Some(20)
+        structured.then_some(20)
     }
 }
 
-fn truthy_operand_score(input: &[u8], ta: &Token, logic_idx: usize) -> Option<u32> {
-    if ta.kind != Tk::Num || !num_is_truthy(&input[ta.start as usize..ta.end as usize]) {
+fn truthy_operand_score(input: &[u8], ta: &Token, structured: bool) -> Option<u32> {
+    if !structured
+        || ta.kind != Tk::Num
+        || !num_is_truthy(&input[ta.start as usize..ta.end as usize])
+    {
         return None;
     }
-    if logic_idx == 1 {
-        Some(55)
-    } else {
-        Some(45)
-    }
+    Some(55)
 }
 
 fn breakout_operand_score(input: &[u8], ta: &Token, broke_out: bool) -> Option<u32> {

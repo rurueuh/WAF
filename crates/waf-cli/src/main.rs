@@ -75,8 +75,28 @@ fn main() -> Result<()> {
 }
 
 fn load_program(path: &PathBuf) -> Result<Program> {
-    let source = std::fs::read_to_string(path)
-        .with_context(|| format!("reading rules file {}", path.display()))?;
+    let source = if path.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(path)
+            .with_context(|| format!("reading rules directory {}", path.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|e| e == "waf").unwrap_or(false))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            anyhow::bail!("no .waf files found in {}", path.display());
+        }
+        let mut combined = String::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading rules file {}", file.display()))?;
+            combined.push_str(&text);
+            combined.push('\n');
+        }
+        combined
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("reading rules file {}", path.display()))?
+    };
     let program = waf_dsl::compile_str(&source).context("compiling ruleset")?;
     Ok(program)
 }

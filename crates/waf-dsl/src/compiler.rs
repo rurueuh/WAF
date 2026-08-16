@@ -2,7 +2,7 @@ use crate::ast::*;
 use crate::error::DslError;
 use aho_corasick::AhoCorasick;
 use bytes::Bytes;
-use waf_core::{Action, Const, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
+use waf_core::{Action, Const, Detector, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
 
 pub fn compile(ruleset: &RuleSet) -> Result<Program, DslError> {
     compile_with(ruleset, waf_parsers::DEFAULT_THRESHOLD as i64)
@@ -20,10 +20,15 @@ pub fn compile_with(ruleset: &RuleSet, detector_threshold: i64) -> Result<Progra
         detector_threshold,
     };
 
+    let mut all_rules: Vec<Rule> = ruleset.rules.clone();
+    for block in &ruleset.inspects {
+        all_rules.extend(expand_inspect(block)?);
+    }
+
     let mut phase_ranges = [(0u32, 0u32); PHASE_COUNT];
     for phase in Phase::ALL {
         let start = c.code.len() as u32;
-        for rule in &ruleset.rules {
+        for rule in &all_rules {
             let required = rule.condition.required_phase();
             let rule_phase = match rule.phase {
                 Some(p) if p.index() >= required.index() => p,
@@ -51,6 +56,39 @@ pub fn compile_with(ruleset: &RuleSet, detector_threshold: i64) -> Result<Progra
     };
     program.validate()?;
     Ok(program)
+}
+
+fn expand_inspect(block: &InspectBlock) -> Result<Vec<Rule>, DslError> {
+    let slug = detector_slug(block.detector);
+    let mut out = Vec::with_capacity(block.subrules.len());
+    for sub in &block.subrules {
+        let mask = block
+            .detector
+            .signal_mask(sub.signal.as_bytes())
+            .ok_or_else(|| DslError::Compile {
+                rule: format!("{slug}.{}", sub.signal),
+                message: format!("unknown {slug} signal '{}'", sub.signal),
+            })?;
+        out.push(Rule {
+            name: format!("{slug}-{}", sub.signal),
+            id: sub.id,
+            phase: block.phase,
+            severity: sub.severity,
+            msg: sub.msg.clone(),
+            tags: sub.tags.clone(),
+            condition: Expr::Detector(block.detector, mask, Box::new(block.input.clone())),
+            action: sub.action.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn detector_slug(detector: Detector) -> &'static str {
+    match detector {
+        Detector::Sqli => "sqli",
+        Detector::Xss => "xss",
+        Detector::Traversal => "traversal",
+    }
 }
 
 struct Compiler {
@@ -140,9 +178,9 @@ impl Compiler {
 
     fn compile_bool(&mut self, e: &Expr) -> Result<(), DslError> {
         match e {
-            Expr::Detector(det, inner) => {
+            Expr::Detector(det, mask, inner) => {
                 self.compile_value(inner)?;
-                self.emit(Inst::Detect(*det));
+                self.emit(Inst::Detect(*det, *mask));
                 let threshold = self.detector_threshold;
                 let c = self.intern_int(threshold);
                 self.emit(Inst::PushConst(c));
@@ -201,9 +239,9 @@ impl Compiler {
                 self.compile_value(inner)?;
                 self.emit(Inst::Transform(*op));
             }
-            Expr::Detector(det, inner) => {
+            Expr::Detector(det, mask, inner) => {
                 self.compile_value(inner)?;
-                self.emit(Inst::Detect(*det));
+                self.emit(Inst::Detect(*det, *mask));
             }
             Expr::Len(inner) => {
                 self.compile_value(inner)?;
@@ -267,7 +305,7 @@ fn stack_effect(inst: Inst) -> i32 {
         | Inst::LoadParam(_)
         | Inst::LoadCookie(_) => 1,
         Inst::Transform(_)
-        | Inst::Detect(_)
+        | Inst::Detect(_, _)
         | Inst::Len
         | Inst::Not
         | Inst::Matches(_)

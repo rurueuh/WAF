@@ -162,9 +162,9 @@ impl Program {
                     let input = stack.pop().as_bytes();
                     stack.push(Value::Bytes(ctx.transform(op, input)));
                 }
-                Inst::Detect(det) => {
+                Inst::Detect(det, mask) => {
                     let input = stack.pop().as_bytes();
-                    stack.push(Value::Int(det.run(input).confidence as i64));
+                    stack.push(Value::Int(det.run_masked(input, mask).confidence as i64));
                 }
                 Inst::Len => {
                     let a = stack.pop().as_bytes();

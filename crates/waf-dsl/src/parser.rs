@@ -8,6 +8,7 @@ use waf_core::{Detector, FieldId, Phase, Severity, TransformOp};
 
 pub fn ruleset(input: &str) -> IResult<&str, RuleSet> {
     let mut rules = Vec::new();
+    let mut inspects = Vec::new();
     let mut i = input;
     loop {
         let (rest, _) = ws(i)?;
@@ -15,11 +16,150 @@ pub fn ruleset(input: &str) -> IResult<&str, RuleSet> {
         if i.is_empty() {
             break;
         }
+        if kw("inspect")(i).is_ok() {
+            let (rest, block) = inspect_block(i)?;
+            inspects.push(block);
+            i = rest;
+            continue;
+        }
         let (rest, r) = rule(i)?;
         rules.push(r);
         i = rest;
     }
-    Ok((i, RuleSet { rules }))
+    Ok((i, RuleSet { rules, inspects }))
+}
+
+fn inspect_block(input: &str) -> IResult<&str, InspectBlock> {
+    let (i, _) = kw("inspect")(input)?;
+    let (i, det_name) = ident(i)?;
+    let detector = detector_name(det_name).ok_or_else(|| perr(i))?;
+    let (i, _) = kw("on")(i)?;
+    let (i, input_expr) = expr(i)?;
+    let (mut i, _) = sym("{")(i)?;
+
+    let mut phase = None;
+    let mut subrules = Vec::new();
+    loop {
+        if let Ok((rest, _)) = sym("}")(i) {
+            i = rest;
+            break;
+        }
+        if let Ok((rest, _)) = kw("phase")(i) {
+            let (rest, p) = ident(rest)?;
+            phase = Some(phase_name(p).ok_or_else(|| perr(rest))?);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("subrule")(i) {
+            let (rest, sr) = subrule(rest)?;
+            subrules.push(sr);
+            i = rest;
+            continue;
+        }
+        return Err(perr(i));
+    }
+
+    Ok((
+        i,
+        InspectBlock {
+            detector,
+            input: input_expr,
+            phase,
+            subrules,
+        },
+    ))
+}
+
+fn subrule(input: &str) -> IResult<&str, SubRule> {
+    let (i, signal) = ident(input)?;
+    let (mut i, _) = sym("{")(i)?;
+
+    let mut id = None;
+    let mut severity = None;
+    let mut msg = None;
+    let mut tags = Vec::new();
+    let mut disruptive = None;
+    let mut score = None;
+
+    loop {
+        if let Ok((rest, _)) = sym("}")(i) {
+            i = rest;
+            break;
+        }
+        if let Ok((rest, _)) = sym(";")(i) {
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("id")(i) {
+            let (rest, n) = integer(rest)?;
+            id = Some(n as u32);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("severity")(i) {
+            let (rest, s) = ident(rest)?;
+            severity = Some(severity_name(s).ok_or_else(|| perr(rest))?);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("msg")(i) {
+            let (rest, s) = string_lit(rest)?;
+            msg = Some(s);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("tags")(i) {
+            let (rest, list) = string_list(rest)?;
+            tags = list;
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("block")(i) {
+            disruptive = Some(Disruptive::Block);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("drop")(i) {
+            disruptive = Some(Disruptive::Drop);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("log")(i) {
+            disruptive = Some(Disruptive::Log);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("pass")(i) {
+            disruptive = Some(Disruptive::Pass);
+            i = rest;
+            continue;
+        }
+        if let Ok((rest, _)) = kw("score")(i) {
+            let (rest, n) = integer(rest)?;
+            score = Some(n as i32);
+            i = rest;
+            continue;
+        }
+        return Err(perr(i));
+    }
+
+    let disruptive = disruptive.unwrap_or(if score.is_some() {
+        Disruptive::ScoreOnly
+    } else {
+        Disruptive::Block
+    });
+
+    Ok((
+        i,
+        SubRule {
+            signal: signal.to_string(),
+            id,
+            severity,
+            msg,
+            tags,
+            action: RuleAction { disruptive, score },
+        },
+    ))
 }
 
 fn rule(input: &str) -> IResult<&str, Rule> {
@@ -229,6 +369,16 @@ fn primary(input: &str) -> IResult<&str, Expr> {
         return Ok((i, Expr::Int(n)));
     }
     let (i, id) = ident(input)?;
+    if let Some(det) = detector_name(id) {
+        if let Ok((i2, _)) = sym(".")(i) {
+            let (i3, sig) = ident(i2)?;
+            let (i4, _) = sym("(")(i3)?;
+            let (i5, arg) = expr(i4)?;
+            let (i5, _) = sym(")")(i5)?;
+            let mask = det.signal_mask(sig.as_bytes()).ok_or_else(|| perr(i2))?;
+            return Ok((i5, Expr::Detector(det, mask, Box::new(arg))));
+        }
+    }
     if let Ok((i2, _)) = sym("(")(i) {
         return call_tail(i2, id);
     }
@@ -246,7 +396,10 @@ fn call_tail<'a>(input: &'a str, name: &'a str) -> IResult<&'a str, Expr> {
     if let Some(d) = detector_name(name) {
         let (i, arg) = expr(input)?;
         let (i, _) = sym(")")(i)?;
-        return Ok((i, Expr::Detector(d, Box::new(arg))));
+        return Ok((
+            i,
+            Expr::Detector(d, waf_parsers::ALL_SIGNALS, Box::new(arg)),
+        ));
     }
     if let Some(t) = transform_name(name) {
         let (i, arg) = expr(input)?;

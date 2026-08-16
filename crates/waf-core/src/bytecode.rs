@@ -92,7 +92,7 @@ pub enum Inst {
     LoadParam(u32),
     LoadCookie(u32),
     Transform(TransformOp),
-    Detect(Detector),
+    Detect(Detector, u16),
     Len,
     Contains,
     StartsWith,

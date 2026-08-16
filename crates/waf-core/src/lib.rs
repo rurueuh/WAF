@@ -79,7 +79,7 @@ mod tests {
         let code = vec![
             Inst::LoadField(FieldId::Query),
             Inst::Transform(TransformOp::FormDecode),
-            Inst::Detect(Detector::Sqli),
+            Inst::Detect(Detector::Sqli, 0xFFFF),
             Inst::PushConst(0),
             Inst::Ge,
             Inst::JumpIfFalse(7),

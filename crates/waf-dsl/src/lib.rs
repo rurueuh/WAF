@@ -137,4 +137,52 @@ mod tests {
             Err(DslError::Parse { .. })
         ));
     }
+
+    const INSPECT: &str = r#"
+        inspect sqli on param_values(query) {
+            phase uri
+            subrule union     { id 942100 severity critical block score 10 }
+            subrule tautology { id 942101 severity critical block score 10 }
+            subrule comment   { id 942106 severity low      score 3        }
+        }
+    "#;
+
+    #[test]
+    fn inspect_block_expands_to_subrules() {
+        let program = compile_str(INSPECT).expect("compile");
+        assert_eq!(program.rules.len(), 3);
+        assert!(program
+            .rules
+            .iter()
+            .any(|r| r.id == 942100 && r.name == "sqli-union"));
+        assert!(program
+            .rules
+            .iter()
+            .any(|r| r.id == 942101 && r.name == "sqli-tautology"));
+    }
+
+    #[test]
+    fn subrules_isolate_signals() {
+        let union_only =
+            compile_str("inspect sqli on param_values(query) { subrule union { block } }").unwrap();
+        let union_req = ctx("/p?id=1%20UNION%20SELECT%20a%20FROM%20b", "curl/8");
+        let taut_req = ctx("/p?id=1%27%20OR%20%271%27%3D%271", "curl/8");
+        assert_eq!(union_only.evaluate(&union_req).decision, Decision::Block);
+        assert_eq!(union_only.evaluate(&taut_req).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn dotted_predicate_selects_signal() {
+        let prog = compile_str("rule \"t\" { when sqli.tautology(param_values(query)) { block } }")
+            .unwrap();
+        let taut = ctx("/p?id=1%27%20OR%20%271%27%3D%271", "curl/8");
+        let union = ctx("/p?id=1%20UNION%20SELECT%20a%20FROM%20b", "curl/8");
+        assert_eq!(prog.evaluate(&taut).decision, Decision::Block);
+        assert_eq!(prog.evaluate(&union).decision, Decision::Allow);
+    }
+
+    #[test]
+    fn unknown_signal_is_a_compile_error() {
+        assert!(compile_str("inspect sqli on query { subrule bogus { block } }").is_err());
+    }
 }

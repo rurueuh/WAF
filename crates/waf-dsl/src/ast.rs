@@ -3,6 +3,25 @@ use waf_core::{Detector, FieldId, Phase, Severity, TransformOp};
 #[derive(Debug, Clone)]
 pub struct RuleSet {
     pub rules: Vec<Rule>,
+    pub inspects: Vec<InspectBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectBlock {
+    pub detector: Detector,
+    pub input: Expr,
+    pub phase: Option<Phase>,
+    pub subrules: Vec<SubRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubRule {
+    pub signal: String,
+    pub id: Option<u32>,
+    pub severity: Option<Severity>,
+    pub msg: Option<String>,
+    pub tags: Vec<String>,
+    pub action: RuleAction,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +72,7 @@ pub enum Expr {
     EndsWith(Box<Expr>, Box<Expr>),
     Matches(Box<Expr>, String),
     AnyOf(Box<Expr>, Vec<String>),
-    Detector(Detector, Box<Expr>),
+    Detector(Detector, u16, Box<Expr>),
     Transform(TransformOp, Box<Expr>),
     Len(Box<Expr>),
     Field(FieldId),
@@ -91,7 +110,7 @@ impl Expr {
             Expr::Not(a)
             | Expr::Matches(a, _)
             | Expr::AnyOf(a, _)
-            | Expr::Detector(_, a)
+            | Expr::Detector(_, _, a)
             | Expr::Transform(_, a)
             | Expr::Len(a) => a.walk_phase(acc),
             Expr::Field(f) => bump(acc, field_phase(*f)),

@@ -1,0 +1,24 @@
+# SQL injection ruleset - one subrule per SQL subsystem.
+# Generic block: inspect <detector> on <expr> { subrule <signal> { ... } }
+# Signals: union, tautology, stacked, function, comment, timing, outfile, query.
+
+inspect sqli on param_values(query) {
+    phase uri
+    subrule union     { id 942100 severity critical msg "SQLi: UNION-based query"    tags ["sqli", "owasp-a03"] block score 10 }
+    subrule tautology { id 942101 severity critical msg "SQLi: boolean tautology"     tags ["sqli", "owasp-a03"] block score 10 }
+    subrule stacked   { id 942102 severity critical msg "SQLi: stacked query"         tags ["sqli", "owasp-a03"] block score 10 }
+    subrule function  { id 942103 severity high     msg "SQLi: dangerous function"    tags ["sqli", "owasp-a03"] block score 8  }
+    subrule outfile   { id 942104 severity critical msg "SQLi: INTO OUTFILE/DUMPFILE" tags ["sqli", "owasp-a03"] block score 10 }
+    subrule timing    { id 942105 severity high     msg "SQLi: time-based blind"      tags ["sqli", "owasp-a03"] block score 8  }
+    subrule comment   { id 942106 severity low      msg "SQLi: comment obfuscation"   tags ["sqli", "owasp-a03"] score 3        }
+}
+
+inspect sqli on param_values(body) {
+    phase body
+    subrule union     { id 942200 severity critical block score 10 }
+    subrule tautology { id 942201 severity critical block score 10 }
+    subrule stacked   { id 942202 severity critical block score 10 }
+    subrule function  { id 942203 severity high     block score 8  }
+    subrule outfile   { id 942204 severity critical block score 10 }
+    subrule timing    { id 942205 severity high     block score 8  }
+}

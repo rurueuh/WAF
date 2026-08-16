@@ -34,13 +34,27 @@ pub enum Detector {
 impl Detector {
     #[inline]
     pub fn run(self, input: &[u8]) -> Detection {
+        self.run_masked(input, ALL_SIGNALS)
+    }
+
+    #[inline]
+    pub fn run_masked(self, input: &[u8], mask: u16) -> Detection {
         match self {
-            Detector::Sqli => sqli::detect(input),
+            Detector::Sqli => sqli::detect_masked(input, mask),
             Detector::Xss => xss::detect(input),
             Detector::Traversal => traversal::detect(input),
         }
     }
+
+    pub fn signal_mask(self, name: &[u8]) -> Option<u16> {
+        match self {
+            Detector::Sqli => sqli::signal_mask(name),
+            Detector::Xss | Detector::Traversal => (name == b"all").then_some(ALL_SIGNALS),
+        }
+    }
 }
+
+pub const ALL_SIGNALS: u16 = 0xFFFF;
 
 #[cfg(test)]
 mod tests {
@@ -67,7 +81,12 @@ mod tests {
 
     #[test]
     fn sqli_head_tautology_without_logic() {
-        for p in [&b"1=1"[..], &b"'a'='a'"[..], &b"1 = 1"[..], &b"x=x"[..]] {
+        for p in [
+            &b"1=1"[..],
+            &b"'a'='a'"[..],
+            &b"1 = 1"[..],
+            &b"' or ''='"[..],
+        ] {
             let d = sqli::detect(p);
             assert!(
                 d.is_match(DEFAULT_THRESHOLD),
@@ -77,12 +96,92 @@ mod tests {
     }
 
     #[test]
-    fn sqli_or_truthy_literal() {
-        for p in [&b"1 or 1"[..], &b"1 OR 2"[..]] {
+    fn sqli_stacked_query_shapes() {
+        for p in [
+            &b"1; DROP TABLE users"[..],
+            &b"1; DELETE FROM users"[..],
+            &b"1; INSERT INTO logs VALUES(1)"[..],
+            &b"1; UPDATE users SET role='admin'"[..],
+            &b"1; SELECT * FROM users"[..],
+        ] {
             let d = sqli::detect(p);
             assert!(
                 d.is_match(DEFAULT_THRESHOLD),
-                "missed or-truthy {p:?}: {d:?}"
+                "missed stacked query {p:?}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_time_based_in_sql_position() {
+        for p in [
+            &b"1' AND SLEEP(5)--"[..],
+            &b"1 AND SLEEP(5)"[..],
+            &b"1 OR pg_sleep(5)--"[..],
+            &b"1; SELECT SLEEP(5)"[..],
+            &b"1 AND BENCHMARK(10000000,MD5(1))--"[..],
+            &b"1) AND SLEEP(5)--"[..],
+            &b"1' AND (SELECT SLEEP(5))--"[..],
+            &b"1 AND UPDATEXML(1,CONCAT(0x7e,USER()),1)--"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed time-based {p:?}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_union_select_adjacency() {
+        for p in [
+            &b"-1 UNION SELECT username,password FROM users"[..],
+            &b"1 UNION ALL SELECT NULL,@@version--"[..],
+            &b"1 UNION/**/SELECT 1,2"[..],
+            &b"1 UNION DISTINCT SELECT 1"[..],
+            &b"1 UNION SELECT password FROM users"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed union-select {p:?}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_no_panic_on_truncated_escape() {
+        for p in [
+            &b"\"\\"[..],
+            &b"'\\"[..],
+            &b"r=\"c>t(<,@#*\\"[..],
+            &b"n='f)o @b &\"1sr,#ciae\\"[..],
+            &b"|n\".e&& \"'>\\"[..],
+        ] {
+            let _ = sqli::detect(p);
+        }
+    }
+
+    #[test]
+    fn sqli_fast_path_matches_all_passes() {
+        let mut state: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] = b"ab1 '\";,()=<>-#/*|&@.orandselctfromuni\\";
+        for _ in 0..40_000 {
+            let len = (rnd() % 64) as usize;
+            let buf: Vec<u8> = (0..len)
+                .map(|_| alphabet[(rnd() as usize) % alphabet.len()])
+                .collect();
+            assert_eq!(
+                sqli::detect(&buf),
+                sqli::detect_all_passes(&buf),
+                "fast path diverged on {:?}",
+                String::from_utf8_lossy(&buf)
             );
         }
     }
@@ -118,6 +217,39 @@ mod tests {
             b"id=42&sort=name".as_slice(),
             b"my.report.2024.pdf".as_slice(),
             b"O'Brien and Sons".as_slice(),
+            b"union members select from three options".as_slice(),
+            b"the union will select delegates from each region".as_slice(),
+            b"clear your cache; update your browser".as_slice(),
+            b"thanks for stopping by; drop me a line".as_slice(),
+            b"delete the app; create a new account".as_slice(),
+            b"int* p; delete p;".as_slice(),
+            b"await sleep(1000) in javascript".as_slice(),
+            b"pg_sleep(0.5) in prose".as_slice(),
+            b"2 or 3".as_slice(),
+            b"coffee or 2".as_slice(),
+            b"between 5 o'clock and 6".as_slice(),
+            b"x = x".as_slice(),
+            b"select 1 or 2 from the menu".as_slice(),
+            b"select 2, 3 from aisle 5 -- ask staff".as_slice(),
+            b"credit union select checking account".as_slice(),
+            b"labor union select committee members".as_slice(),
+            b"teachers union select their new president".as_slice(),
+            b"union square select shops".as_slice(),
+            b"retail union selects a new logo".as_slice(),
+            b"benchmark(results)".as_slice(),
+            b"group_concat(names)".as_slice(),
+            b"sleep(8)".as_slice(),
+            b"unhex(data)".as_slice(),
+            b"current_user(profile)".as_slice(),
+            b"print(sleep(1000)) in the loop".as_slice(),
+            b"while(sleep(500)) retry".as_slice(),
+            b"await(sleep(1000))".as_slice(),
+            b"(sleep(1000))".as_slice(),
+            b"eat, sleep(8), repeat daily".as_slice(),
+            b"foo, sleep(5)".as_slice(),
+            b"work hard and sleep(8) well".as_slice(),
+            b"you need food and sleep(8) daily".as_slice(),
+            b"diet or sleep(8) matters most".as_slice(),
         ] {
             let d = sqli::detect(p);
             assert!(
