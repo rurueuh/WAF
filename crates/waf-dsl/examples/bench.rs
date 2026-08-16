@@ -71,7 +71,11 @@ fn main() {
     let iters = 300_000;
     run(
         &program,
-        make_ctx("/search?q=hello+world&page=2", "Mozilla/5.0", "name=alice&city=paris"),
+        make_ctx(
+            "/search?q=hello+world&page=2",
+            "Mozilla/5.0",
+            "name=alice&city=paris",
+        ),
         "benign request",
         iters,
     );

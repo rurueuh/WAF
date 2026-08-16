@@ -5,7 +5,11 @@ use waf_core::bytes::Bytes;
 use waf_core::{Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, RequestView};
 
 #[derive(Parser)]
-#[command(name = "waf", version, about = "WAF engine: compiler, scanner and L7 proxy")]
+#[command(
+    name = "waf",
+    version,
+    about = "WAF engine: compiler, scanner and L7 proxy"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

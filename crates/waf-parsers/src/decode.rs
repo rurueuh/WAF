@@ -61,10 +61,8 @@ fn decode_percent<'b>(input: &'b [u8], bump: &'b Bump, plus_as_space: bool) -> &
                     hex_val(input[i + 4]),
                     hex_val(input[i + 5]),
                 ) {
-                    let cp = ((a as u32) << 12)
-                        | ((b1 as u32) << 8)
-                        | ((c1 as u32) << 4)
-                        | (d as u32);
+                    let cp =
+                        ((a as u32) << 12) | ((b1 as u32) << 8) | ((c1 as u32) << 4) | (d as u32);
                     push_codepoint(&mut out, cp);
                     i += 6;
                     continue;
@@ -89,6 +87,24 @@ pub fn percent_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
 
 pub fn form_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     decode_percent(input, bump, true)
+}
+
+pub fn param_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    for seg in input.split(|&b| b == b'&') {
+        let value = match memchr(b'=', seg) {
+            Some(p) => &seg[p + 1..],
+            None => seg,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(form_decode(value, bump));
+    }
+    out.into_bump_slice()
 }
 
 pub fn percent_decode_twice<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {

@@ -72,9 +72,12 @@ impl ExecutionContext {
             FieldId::Version => Value::Bytes(self.request.version().as_bytes()),
             FieldId::ContentType => Value::Bytes(self.request.content_type().unwrap_or(&[])),
             FieldId::UserAgent => Value::Bytes(self.request.user_agent().unwrap_or(&[])),
-            FieldId::ContentLength => {
-                Value::Int(self.request.content_length().map(|v| v as i64).unwrap_or(-1))
-            }
+            FieldId::ContentLength => Value::Int(
+                self.request
+                    .content_length()
+                    .map(|v| v as i64)
+                    .unwrap_or(-1),
+            ),
         }
     }
 
@@ -107,6 +110,7 @@ impl ExecutionContext {
             TransformOp::PercentDecode => decode::percent_decode(input, b),
             TransformOp::PercentDecodeTwice => decode::percent_decode_twice(input, b),
             TransformOp::FormDecode => decode::form_decode(input, b),
+            TransformOp::ParamValues => decode::param_values(input, b),
             TransformOp::HtmlEntityDecode => decode::html_entity_decode(input, b),
             TransformOp::RemoveNulls => decode::remove_nulls(input, b),
             TransformOp::CompressWhitespace => decode::compress_whitespace(input, b),

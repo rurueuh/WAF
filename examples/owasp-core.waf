@@ -7,7 +7,7 @@ rule "sqli-query" {
     severity critical
     msg "SQL injection detected in query arguments"
     tags ["sqli", "owasp-a03", "attack-sqli"]
-    when sqli(url_decode(query)) {
+    when sqli(param_values(query)) {
         block
         score 10
     }
@@ -19,7 +19,7 @@ rule "sqli-body" {
     severity critical
     msg "SQL injection detected in request body"
     tags ["sqli", "owasp-a03", "attack-sqli"]
-    when sqli(form_decode(body)) {
+    when sqli(param_values(body)) {
         block
         score 10
     }

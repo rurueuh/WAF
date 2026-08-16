@@ -63,8 +63,14 @@ mod tests {
             max_stack: 4,
         };
         prog.validate().unwrap();
-        assert_eq!(prog.execute(Phase::Uri, &ctx("/admin/login")).decision, Decision::Block);
-        assert_eq!(prog.execute(Phase::Uri, &ctx("/home")).decision, Decision::Allow);
+        assert_eq!(
+            prog.execute(Phase::Uri, &ctx("/admin/login")).decision,
+            Decision::Block
+        );
+        assert_eq!(
+            prog.execute(Phase::Uri, &ctx("/home")).decision,
+            Decision::Allow
+        );
     }
 
     #[test]
@@ -99,7 +105,10 @@ mod tests {
             max_stack: 4,
         };
         prog.validate().unwrap();
-        let malicious = prog.execute(Phase::Uri, &ctx("/s?q=1%20UNION%20SELECT%20pass%20FROM%20users"));
+        let malicious = prog.execute(
+            Phase::Uri,
+            &ctx("/s?q=1%20UNION%20SELECT%20pass%20FROM%20users"),
+        );
         assert_eq!(malicious.decision, Decision::Block);
         let benign = prog.execute(Phase::Uri, &ctx("/s?q=hello%20world"));
         assert_eq!(benign.decision, Decision::Allow);

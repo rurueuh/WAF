@@ -105,9 +105,7 @@ impl Expr {
 fn field_phase(f: FieldId) -> Phase {
     match f {
         FieldId::Body => Phase::Body,
-        FieldId::ContentType
-        | FieldId::UserAgent
-        | FieldId::ContentLength => Phase::Headers,
+        FieldId::ContentType | FieldId::UserAgent | FieldId::ContentLength => Phase::Headers,
         _ => Phase::Uri,
     }
 }

@@ -2,9 +2,9 @@ use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::character::complete::{alpha1, alphanumeric1, char, digit1, multispace0};
 use nom::combinator::recognize;
+use nom::error::{Error, ErrorKind};
 use nom::multi::many0;
 use nom::sequence::pair;
-use nom::error::{Error, ErrorKind};
 use nom::{Err, IResult};
 
 pub fn perr(i: &str) -> Err<Error<&str>> {

@@ -2,9 +2,7 @@ use crate::ast::*;
 use crate::error::DslError;
 use aho_corasick::AhoCorasick;
 use bytes::Bytes;
-use waf_core::{
-    Action, Const, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT,
-};
+use waf_core::{Action, Const, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
 
 pub fn compile(ruleset: &RuleSet) -> Result<Program, DslError> {
     compile_with(ruleset, waf_parsers::DEFAULT_THRESHOLD as i64)

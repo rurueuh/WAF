@@ -68,7 +68,7 @@ pub fn detect(input: &[u8]) -> Detection {
     for initial in [None, Some(b'\''), Some(b'"')] {
         for backslash_escapes in [true, false] {
             let ts = tokenize(input, initial, backslash_escapes);
-            let d = score(input, &ts);
+            let d = score(input, &ts, initial.is_some());
             if d.confidence > best.confidence {
                 best = d;
             }
@@ -166,13 +166,7 @@ fn tokenize(input: &[u8], initial: Option<u8>, backslash_escapes: bool) -> Token
                     i += 1;
                 }
                 let word = &input[start..i];
-                let followed_by_paren = {
-                    let mut j = i;
-                    while j < n && matches!(input[j], b' ' | b'\t' | b'\n' | b'\r') {
-                        j += 1;
-                    }
-                    j < n && input[j] == b'('
-                };
+                let followed_by_paren = i < n && input[i] == b'(';
                 ts.push(classify_word(word, followed_by_paren), start, i);
             }
             b'@' | b':' | b'$' | b'?' => {
@@ -333,6 +327,10 @@ fn is_keyword(w: &[u8]) -> bool {
 }
 
 fn is_danger_fn(w: &[u8]) -> bool {
+    is_hard_danger_fn(w) || is_soft_danger_fn(w)
+}
+
+fn is_hard_danger_fn(w: &[u8]) -> bool {
     matches!(
         w,
         b"sleep"
@@ -342,24 +340,42 @@ fn is_danger_fn(w: &[u8]) -> bool {
             | b"extractvalue"
             | b"load_file"
             | b"make_set"
-            | b"elt"
+            | b"group_concat"
+            | b"unhex"
+            | b"current_user"
+    )
+}
+
+fn is_soft_danger_fn(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"elt"
             | b"exp"
             | b"floor"
             | b"rand"
             | b"concat"
-            | b"group_concat"
             | b"char"
-            | b"unhex"
             | b"ord"
             | b"ascii"
             | b"substring"
             | b"version"
             | b"database"
-            | b"current_user"
     )
 }
 
-fn score(input: &[u8], ts: &TokenStream) -> Detection {
+fn token_is_hard_danger_fn(input: &[u8], t: &Token) -> bool {
+    let s = &input[t.start as usize..t.end as usize];
+    if s.len() >= KW_BUF {
+        return false;
+    }
+    let mut buf = [0u8; KW_BUF];
+    for (dst, &src) in buf.iter_mut().zip(s.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    is_hard_danger_fn(&buf[..s.len()])
+}
+
+fn score(input: &[u8], ts: &TokenStream, broke_out: bool) -> Detection {
     let toks = ts.kinds();
     if toks.is_empty() {
         return Detection::NONE;
@@ -372,24 +388,24 @@ fn score(input: &[u8], ts: &TokenStream) -> Detection {
     let mut has_comment = false;
     let mut has_versioned = false;
 
+    let structured = has_hard_sql_structure(input, toks, broke_out);
+
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
             Tk::Union => {
-                if let Some(next) = next_significant(toks, idx) {
-                    if next.kind == Tk::Keyword && slice_eq_ic(input, &next, b"select") {
-                        confidence += 75;
-                        signature = "sqli/union-select";
-                    } else {
-                        confidence += 45;
-                        signature = "sqli/union";
-                    }
-                } else {
+                if union_reaches_select(input, toks, idx) {
+                    confidence += 75;
+                    signature = "sqli/union-select";
+                } else if structured {
                     confidence += 45;
+                    signature = "sqli/union";
                 }
             }
             Tk::DangerFn => {
-                confidence += 65;
-                signature = "sqli/dangerous-function";
+                if structured || token_is_hard_danger_fn(input, t) {
+                    confidence += 65;
+                    signature = "sqli/dangerous-function";
+                }
             }
             Tk::VersionedComment => {
                 has_versioned = true;
@@ -405,21 +421,13 @@ fn score(input: &[u8], ts: &TokenStream) -> Detection {
                 } else if slice_eq_ic(input, t, b"outfile") || slice_eq_ic(input, t, b"dumpfile") {
                     confidence += 70;
                     signature = "sqli/into-outfile";
-                } else if slice_eq_ic(input, t, b"waitfor") || slice_eq_ic(input, t, b"delay") {
+                } else if slice_eq_ic(input, t, b"waitfor") {
                     confidence += 55;
                     signature = "sqli/time-based";
                 }
             }
-            Tk::Semi => {
-                if let Some(next) = next_significant(toks, idx) {
-                    if next.kind == Tk::Keyword || next.kind == Tk::DangerFn {
-                        confidence += 60;
-                        signature = "sqli/stacked-query";
-                    }
-                }
-            }
             Tk::Logic => {
-                if let Some(taut) = tautology_after(toks, idx) {
+                if let Some(taut) = tautology_after(input, toks, idx, broke_out, structured) {
                     confidence += taut;
                     if taut >= 45 {
                         signature = "sqli/tautology";
@@ -430,21 +438,27 @@ fn score(input: &[u8], ts: &TokenStream) -> Detection {
         }
     }
 
-    if has_select && has_from {
+    if stacked_query(input, toks) {
+        confidence += 60;
+        signature = "sqli/stacked-query";
+    }
+    if let Some(taut) = head_tautology(input, toks) {
+        confidence += taut;
+        signature = "sqli/tautology";
+    }
+    if has_select && has_from && select_has_sql_projection(input, toks) {
         confidence += 30;
     }
     if has_versioned {
         confidence += 50;
         signature = "sqli/versioned-comment";
     }
-    if has_comment && trailing_comment(toks) {
+    if has_comment && line_comment_to_segment_end(input, toks) && structured {
         confidence += 35;
     }
-    if has_tautology_comparison(input, toks) {
+    if broke_out && unbalanced_quote(input) && or_truthy_head(input, toks) {
         confidence += 55;
-        if signature == "sqli/heuristic" {
-            signature = "sqli/tautology";
-        }
+        signature = "sqli/tautology";
     }
     if unbalanced_quote(input) && confidence > 0 {
         confidence += 15;
@@ -457,26 +471,241 @@ fn score(input: &[u8], ts: &TokenStream) -> Detection {
     }
 }
 
-fn tautology_after(toks: &[Token], logic_idx: usize) -> Option<u32> {
-    let a = next_index(toks, logic_idx)?;
+fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool) -> bool {
+    if breakout_is_structural(input, toks, broke_out) {
+        return true;
+    }
+    if stacked_query(input, toks) {
+        return true;
+    }
+    for (idx, t) in toks.iter().enumerate() {
+        match t.kind {
+            Tk::VersionedComment => return true,
+            Tk::Union => {
+                if union_reaches_select(input, toks, idx) {
+                    return true;
+                }
+            }
+            Tk::DangerFn => {
+                if token_is_hard_danger_fn(input, t) {
+                    return true;
+                }
+            }
+            Tk::Var => {
+                if input[t.start as usize..t.end as usize].starts_with(b"@@") {
+                    return true;
+                }
+            }
+            Tk::Keyword
+                if slice_eq_ic(input, t, b"information_schema")
+                    || slice_eq_ic(input, t, b"sysobjects")
+                    || slice_eq_ic(input, t, b"sysusers")
+                    || slice_eq_ic(input, t, b"outfile")
+                    || slice_eq_ic(input, t, b"dumpfile")
+                    || slice_eq_ic(input, t, b"waitfor") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    select_has_sql_projection(input, toks) && has_keyword(input, toks, b"from")
+}
+
+fn breakout_is_structural(input: &[u8], toks: &[Token], broke_out: bool) -> bool {
+    if !broke_out || !unbalanced_quote(input) || toks.is_empty() {
+        return false;
+    }
+    if toks.len() < 2 {
+        return false;
+    }
+    matches!(
+        toks[1].kind,
+        Tk::Logic | Tk::Semi | Tk::Cmp | Tk::Comment | Tk::VersionedComment | Tk::RParen
+    )
+}
+
+fn has_keyword(input: &[u8], toks: &[Token], kw: &[u8]) -> bool {
+    toks.iter()
+        .any(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, kw))
+}
+
+fn union_reaches_select(input: &[u8], toks: &[Token], union_idx: usize) -> bool {
+    toks[union_idx + 1..]
+        .iter()
+        .any(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, b"select"))
+}
+
+fn is_statement_keyword(input: &[u8], t: &Token) -> bool {
+    [
+        b"select".as_slice(),
+        b"insert",
+        b"update",
+        b"delete",
+        b"drop",
+        b"create",
+        b"alter",
+        b"exec",
+        b"execute",
+        b"declare",
+        b"grant",
+        b"revoke",
+        b"waitfor",
+    ]
+    .iter()
+    .any(|kw| slice_eq_ic(input, t, kw))
+}
+
+fn stacked_query(input: &[u8], toks: &[Token]) -> bool {
+    for idx in 0..toks.len() {
+        if toks[idx].kind != Tk::Semi {
+            continue;
+        }
+        let Some(k) = next_index(toks, idx) else {
+            continue;
+        };
+        let head = toks[k];
+        if head.kind == Tk::DangerFn {
+            if token_is_hard_danger_fn(input, &head) {
+                return true;
+            }
+            continue;
+        }
+        if head.kind != Tk::Keyword || !is_statement_keyword(input, &head) {
+            continue;
+        }
+        match next_index(toks, k) {
+            Some(j) if toks[j].kind == Tk::LParen => continue,
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
+    let Some(sel) = toks
+        .iter()
+        .position(|t| t.kind == Tk::Keyword && slice_eq_ic(input, t, b"select"))
+    else {
+        return false;
+    };
+    for t in &toks[sel + 1..] {
+        if t.kind == Tk::Keyword && slice_eq_ic(input, t, b"from") {
+            return false;
+        }
+        match t.kind {
+            Tk::Comma | Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::Union => return true,
+            Tk::Op if input[t.start as usize..t.end as usize] == *b"*" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn head_tautology(input: &[u8], toks: &[Token]) -> Option<u32> {
+    let a = toks
+        .iter()
+        .position(|t| !matches!(t.kind, Tk::Comment | Tk::VersionedComment | Tk::LParen))?;
     let ta = toks[a];
     if !is_operand(ta.kind) {
         return None;
     }
-    let b = next_index(toks, a)?;
+    let b = next_meaningful(toks, a)?;
+    let tb = toks[b];
+    if tb.kind != Tk::Cmp || !is_equality_cmp(input, &tb) {
+        return None;
+    }
+    let c = next_meaningful(toks, b)?;
+    let tc = toks[c];
+    if !is_operand(tc.kind) || !operands_always_equal(input, &ta, &tc) {
+        return None;
+    }
+    if next_meaningful(toks, c).is_some() {
+        return None;
+    }
+    Some(55)
+}
+
+fn tautology_after(
+    input: &[u8],
+    toks: &[Token],
+    logic_idx: usize,
+    broke_out: bool,
+    structured: bool,
+) -> Option<u32> {
+    let a = next_meaningful(toks, logic_idx)?;
+    let ta = toks[a];
+    if !is_operand(ta.kind) {
+        return None;
+    }
+    let Some(b) = next_meaningful(toks, a) else {
+        if let Some(s) = breakout_operand_score(input, &ta, broke_out) {
+            return Some(s);
+        }
+        return truthy_operand_score(input, &ta, logic_idx);
+    };
     let tb = toks[b];
     if tb.kind != Tk::Cmp {
-        if is_operand(tb.kind) {
-            return Some(20);
+        if let Some(s) = breakout_operand_score(input, &ta, broke_out) {
+            return Some(s);
         }
-        return Some(15);
+        return Some(20);
     }
-    let c = next_index(toks, b)?;
-    if is_operand(toks[c].kind) {
+    let c = next_meaningful(toks, b)?;
+    let tc = toks[c];
+    if !is_operand(tc.kind) {
+        return Some(25);
+    }
+    if is_equality_cmp(input, &tb) && operands_always_equal(input, &ta, &tc) {
+        if structured || next_meaningful(toks, c).is_none() {
+            Some(55)
+        } else {
+            Some(25)
+        }
+    } else {
+        Some(20)
+    }
+}
+
+fn truthy_operand_score(input: &[u8], ta: &Token, logic_idx: usize) -> Option<u32> {
+    if ta.kind != Tk::Num || !num_is_truthy(&input[ta.start as usize..ta.end as usize]) {
+        return None;
+    }
+    if logic_idx == 1 {
         Some(55)
     } else {
-        Some(25)
+        Some(45)
     }
+}
+
+fn breakout_operand_score(input: &[u8], ta: &Token, broke_out: bool) -> Option<u32> {
+    if broke_out && ta.kind == Tk::Str && is_open_string(input, ta) {
+        return Some(55);
+    }
+    None
+}
+
+fn or_truthy_head(input: &[u8], toks: &[Token]) -> bool {
+    toks.len() >= 3
+        && toks[0].kind == Tk::Str
+        && toks[1].kind == Tk::Logic
+        && toks[2].kind == Tk::Num
+        && num_is_truthy(&input[toks[2].start as usize..toks[2].end as usize])
+}
+
+fn num_is_truthy(s: &[u8]) -> bool {
+    s.iter().any(|&b| b.is_ascii_hexdigit() && b != b'0')
+}
+
+fn is_open_string(input: &[u8], t: &Token) -> bool {
+    let s = &input[t.start as usize..t.end as usize];
+    let (Some(&first), Some(&last)) = (s.first(), s.last()) else {
+        return false;
+    };
+    if first != b'\'' && first != b'"' {
+        return false;
+    }
+    s.len() == 1 || last != first
 }
 
 #[inline]
@@ -495,53 +724,51 @@ fn next_index(toks: &[Token], from: usize) -> Option<usize> {
     None
 }
 
-fn prev_index(toks: &[Token], from: usize) -> Option<usize> {
-    let mut j = from;
-    while j > 0 {
-        j -= 1;
-        if !matches!(toks[j].kind, Tk::Comment | Tk::VersionedComment) {
+fn next_meaningful(toks: &[Token], from: usize) -> Option<usize> {
+    let mut j = from + 1;
+    while j < toks.len() {
+        if !matches!(
+            toks[j].kind,
+            Tk::Comment | Tk::VersionedComment | Tk::LParen | Tk::RParen
+        ) {
             return Some(j);
         }
+        j += 1;
     }
     None
 }
 
-fn has_tautology_comparison(input: &[u8], toks: &[Token]) -> bool {
-    for idx in 0..toks.len() {
-        if toks[idx].kind != Tk::Cmp {
-            continue;
-        }
-        let (Some(l), Some(r)) = (prev_index(toks, idx), next_index(toks, idx)) else {
-            continue;
-        };
-        let lt = toks[l];
-        let rt = toks[r];
-        if !is_operand(lt.kind) || !is_operand(rt.kind) {
-            continue;
-        }
-        let both_literals =
-            matches!(lt.kind, Tk::Num | Tk::Str) && matches!(rt.kind, Tk::Num | Tk::Str);
-        if both_literals || token_eq_ic(input, &lt, &rt) {
-            return true;
-        }
+fn is_equality_cmp(input: &[u8], t: &Token) -> bool {
+    matches!(
+        &input[t.start as usize..t.end as usize],
+        b"=" | b"==" | b"<>" | b"!=" | b"<=>"
+    )
+}
+
+fn operands_always_equal(input: &[u8], a: &Token, c: &Token) -> bool {
+    literal_body(input, a).eq_ignore_ascii_case(literal_body(input, c))
+}
+
+fn literal_body<'a>(input: &'a [u8], t: &Token) -> &'a [u8] {
+    let s = &input[t.start as usize..t.end as usize];
+    if t.kind != Tk::Str {
+        return s;
     }
-    false
+    let s = s
+        .strip_prefix(b"'")
+        .or_else(|| s.strip_prefix(b"\""))
+        .unwrap_or(s);
+    s.strip_suffix(b"'")
+        .or_else(|| s.strip_suffix(b"\""))
+        .unwrap_or(s)
 }
 
-fn token_eq_ic(input: &[u8], a: &Token, b: &Token) -> bool {
-    let sa = &input[a.start as usize..a.end as usize];
-    let sb = &input[b.start as usize..b.end as usize];
-    sa.eq_ignore_ascii_case(sb)
-}
-
-fn next_significant(toks: &[Token], from: usize) -> Option<Token> {
-    next_index(toks, from).map(|i| toks[i])
-}
-
-fn trailing_comment(toks: &[Token]) -> bool {
-    toks.last()
-        .map(|t| matches!(t.kind, Tk::Comment | Tk::VersionedComment))
-        .unwrap_or(false)
+fn line_comment_to_segment_end(input: &[u8], toks: &[Token]) -> bool {
+    toks.iter().any(|t| {
+        t.kind == Tk::Comment
+            && matches!(input.get(t.start as usize), Some(b'-') | Some(b'#'))
+            && (t.end as usize == input.len() || input[t.end as usize] == b'\n')
+    })
 }
 
 fn unbalanced_quote(input: &[u8]) -> bool {

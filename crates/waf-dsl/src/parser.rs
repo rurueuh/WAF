@@ -346,6 +346,7 @@ fn transform_name(id: &str) -> Option<TransformOp> {
         "url_decode" => TransformOp::PercentDecode,
         "url_decode2" => TransformOp::PercentDecodeTwice,
         "form_decode" => TransformOp::FormDecode,
+        "param_values" => TransformOp::ParamValues,
         "lower" | "lowercase" => TransformOp::Lowercase,
         "html_decode" => TransformOp::HtmlEntityDecode,
         "remove_nulls" => TransformOp::RemoveNulls,

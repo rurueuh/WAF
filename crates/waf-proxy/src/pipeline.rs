@@ -5,9 +5,7 @@ use http::Version;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use std::net::SocketAddr;
-use waf_core::{
-    EngineConfig, ExecutionContext, HttpVersion, Phase, Program, RequestView, Verdict,
-};
+use waf_core::{EngineConfig, ExecutionContext, HttpVersion, Phase, Program, RequestView, Verdict};
 
 pub struct Inspected {
     pub parts: Parts,

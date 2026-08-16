@@ -56,6 +56,7 @@ pub enum TransformOp {
     PercentDecode,
     PercentDecodeTwice,
     FormDecode,
+    ParamValues,
     HtmlEntityDecode,
     RemoveNulls,
     CompressWhitespace,

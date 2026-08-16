@@ -100,8 +100,8 @@ fn tag_weight(name: &[u8]) -> u32 {
         b"iframe" | b"object" | b"embed" | b"frame" | b"frameset" => 60,
         b"svg" | b"math" | b"form" | b"isindex" | b"base" => 40,
         b"img" | b"image" | b"video" | b"audio" | b"source" | b"body" | b"style" | b"link"
-        | b"meta" | b"input" | b"details" | b"marquee" | b"select" | b"textarea"
-        | b"template" | b"a" | b"div" | b"table" | b"td" | b"button" | b"keygen" => 20,
+        | b"meta" | b"input" | b"details" | b"marquee" | b"select" | b"textarea" | b"template"
+        | b"a" | b"div" | b"table" | b"td" | b"button" | b"keygen" => 20,
         _ => 0,
     }
 }
