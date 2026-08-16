@@ -29,7 +29,10 @@ enum Tok {
 pub fn matches(predicate: &str, row: &Row) -> bool {
     let cleaned = strip_comments(predicate);
     let toks = lex(&cleaned);
-    let mut parser = Parser { toks: &toks, pos: 0 };
+    let mut parser = Parser {
+        toks: &toks,
+        pos: 0,
+    };
     match parser.parse_or() {
         Some(node) if parser.pos == toks.len() => eval(&node, row),
         _ => false,

@@ -1,5 +1,6 @@
 mod attack;
 mod backend;
+mod client;
 mod sqltoy;
 
 use anyhow::{Context, Result};
@@ -25,6 +26,12 @@ enum Command {
     Attack {
         #[arg(long, default_value = "http://127.0.0.1:9000")]
         direct: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        waf: String,
+        #[arg(long)]
+        verbose: bool,
+    },
+    Client {
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         waf: String,
         #[arg(long)]
@@ -58,6 +65,9 @@ fn main() -> Result<()> {
             verbose,
         } => {
             runtime.block_on(attack::run(&direct, &waf, verbose));
+        }
+        Command::Client { waf, verbose } => {
+            runtime.block_on(client::run(&waf, verbose));
         }
     }
     Ok(())

@@ -10,8 +10,9 @@ RULES="${RULES:-examples/owasp-core.waf}"
 echo "building release binaries..."
 cargo build --release -p waf-cli -p waf-testbed
 
-WAF_BIN="target/release/waf"
-TB_BIN="target/release/waf-testbed"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+WAF_BIN="$TARGET_DIR/release/waf"
+TB_BIN="$TARGET_DIR/release/waf-testbed"
 
 cleanup() {
     [ -n "${BACKEND_PID:-}" ] && kill "$BACKEND_PID" 2>/dev/null || true
@@ -33,4 +34,8 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
+echo "=== RED TEAM: attacks (direct vs WAF) ==="
 "$TB_BIN" attack --direct "http://$BACKEND_ADDR" --waf "http://$WAF_ADDR" --verbose
+
+echo "=== WHITE TEAM: benign traffic, false-positive check ==="
+"$TB_BIN" client --waf "http://$WAF_ADDR"

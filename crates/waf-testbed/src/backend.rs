@@ -81,7 +81,10 @@ fn login(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
     dump.push(']');
 
     if count == 0 {
-        return json(StatusCode::UNAUTHORIZED, "{\"error\":\"invalid credentials\"}");
+        return json(
+            StatusCode::UNAUTHORIZED,
+            "{\"error\":\"invalid credentials\"}",
+        );
     }
     let payload = format!("{{\"authenticated\":true,\"rows\":{count},\"users\":{dump}}}\n");
     json(StatusCode::OK, &payload)
@@ -105,7 +108,10 @@ fn products(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
         }
     }
     out.push(']');
-    json(StatusCode::OK, &format!("{{\"rows\":{count},\"products\":{out}}}\n"))
+    json(
+        StatusCode::OK,
+        &format!("{{\"rows\":{count},\"products\":{out}}}\n"),
+    )
 }
 
 fn search(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
@@ -117,7 +123,10 @@ fn search(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
 }
 
 fn download(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
-    let file = params.get("file").cloned().unwrap_or_else(|| "index.html".to_string());
+    let file = params
+        .get("file")
+        .cloned()
+        .unwrap_or_else(|| "index.html".to_string());
     let joined = format!("webroot/{file}");
     let resolved = lexically_resolve(&joined);
     match vfs().get(resolved.as_str()) {
@@ -127,7 +136,10 @@ fn download(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
 }
 
 fn ping(params: &HashMap<String, String>) -> Response<Full<Bytes>> {
-    let host = params.get("host").cloned().unwrap_or_else(|| "127.0.0.1".to_string());
+    let host = params
+        .get("host")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     let command = format!("ping -c 1 {host}");
     let output = run_shell(&command);
     text(StatusCode::OK, &output)

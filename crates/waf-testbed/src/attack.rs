@@ -97,9 +97,8 @@ pub async fn run(direct: &str, waf: &str, verbose: bool) {
 
 async fn probe(client: &Client<HttpConnector, Full<Bytes>>, base: &str, case: &Case) -> Hit {
     let (status, body) = send(client, base, case).await;
-    let hostile = status != 403
-        && status != 0
-        && (case.marker.is_empty() || body.contains(case.marker));
+    let hostile =
+        status != 403 && status != 0 && (case.marker.is_empty() || body.contains(case.marker));
 
     let label = match case.kind {
         _ if status == 0 => "conn-error".to_string(),
@@ -203,9 +202,39 @@ fn cases() -> Vec<Case> {
             marker: "FLAG{",
         },
         Case {
+            name: "sqli-truthy-operand",
+            method: "GET",
+            path: format!("/api/login?user=admin&pass={}", enc("' OR '1")),
+            body: None,
+            ua: None,
+            kind: Kind::Attack,
+            marker: "FLAG{",
+        },
+        Case {
+            name: "sqli-truthy-number",
+            method: "GET",
+            path: format!("/api/login?user=admin&pass={}", enc("' OR 1 OR ")),
+            body: None,
+            ua: None,
+            kind: Kind::Attack,
+            marker: "FLAG{",
+        },
+        Case {
+            name: "sqli-col-tautology",
+            method: "GET",
+            path: format!("/api/products?id={}", enc("id")),
+            body: None,
+            ua: None,
+            kind: Kind::Attack,
+            marker: "SECRET-Enterprise",
+        },
+        Case {
             name: "xss-reflected",
             method: "GET",
-            path: format!("/search?q={}", enc("<script>alert(document.cookie)</script>")),
+            path: format!(
+                "/search?q={}",
+                enc("<script>alert(document.cookie)</script>")
+            ),
             body: None,
             ua: None,
             kind: Kind::Attack,
