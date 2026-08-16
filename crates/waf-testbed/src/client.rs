@@ -220,7 +220,10 @@ fn corpus() -> Vec<Sample> {
         ),
         ("prose-dashes", "select 2, 3 from aisle 5 -- ask staff"),
         ("sql-english", "union members select from three options"),
-        ("sql-english", "the union will select delegates from each region"),
+        (
+            "sql-english",
+            "the union will select delegates from each region",
+        ),
         ("sql-english", "select 1 or 2 from the menu"),
         ("everyday-english", "clear your cache; update your browser"),
         ("everyday-english", "thanks for stopping by; drop me a line"),
@@ -230,6 +233,18 @@ fn corpus() -> Vec<Sample> {
         ("math-logic", "2 or 3"),
         ("math-logic", "x = x"),
         ("apostrophes", "between 5 o'clock and 6"),
+        ("sql-english", "credit union select checking account"),
+        ("sql-english", "labor union select committee members"),
+        ("sql-english", "teachers union select their new president"),
+        ("code-paste", "benchmark(results)"),
+        ("code-paste", "group_concat(names)"),
+        ("code-paste", "sleep(8)"),
+        ("code-paste", "print(sleep(1000)) in the loop"),
+        ("code-paste", "eat, sleep(8), repeat daily"),
+        ("code-paste", "while(sleep(500)) retry"),
+        ("everyday-english", "work hard and sleep(8) well"),
+        ("everyday-english", "you need food and sleep(8) daily"),
+        ("everyday-english", "diet or sleep(8) matters most"),
     ];
     ROWS.iter()
         .map(|(category, text)| Sample { category, text })
