@@ -1,6 +1,8 @@
 mod attack;
 mod backend;
+mod benign;
 mod client;
+mod sqli;
 mod sqltoy;
 
 use anyhow::{Context, Result};
@@ -37,6 +39,20 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    Sqli {
+        #[arg(long, default_value = "http://127.0.0.1:9000")]
+        direct: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        waf: String,
+        #[arg(long)]
+        verbose: bool,
+    },
+    Benign {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        waf: String,
+        #[arg(long)]
+        verbose: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -68,6 +84,16 @@ fn main() -> Result<()> {
         }
         Command::Client { waf, verbose } => {
             runtime.block_on(client::run(&waf, verbose));
+        }
+        Command::Sqli {
+            direct,
+            waf,
+            verbose,
+        } => {
+            runtime.block_on(sqli::run(&direct, &waf, verbose));
+        }
+        Command::Benign { waf, verbose } => {
+            runtime.block_on(benign::run(&waf, verbose));
         }
     }
     Ok(())

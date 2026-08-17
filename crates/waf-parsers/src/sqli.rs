@@ -532,6 +532,14 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detectio
     {
         confidence += 35;
     }
+    if mask & signals::COMMENT != 0 && broke_out && breakout_into_comment(toks) {
+        confidence += 55;
+        signature = "sqli/comment-terminator";
+    }
+    if mask & signals::TAUTOLOGY != 0 && numeric_boolean_chain(input, toks) {
+        confidence += 55;
+        signature = "sqli/tautology";
+    }
     if mask & signals::TAUTOLOGY != 0
         && broke_out
         && unbalanced_quote(input)
@@ -610,8 +618,7 @@ fn union_select_adjacent(input: &[u8], toks: &[Token], union_idx: usize) -> bool
                 continue
             }
             Tk::Keyword if slice_eq_ic(input, t, b"select") => {
-                return select_has_sql_projection(input, &toks[k..])
-                    || follows_with_keyword(input, toks, k + 1, b"from");
+                return select_has_sql_projection(input, &toks[k..]);
             }
             _ => return false,
         }
@@ -751,14 +758,31 @@ fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
     else {
         return false;
     };
-    for t in &toks[sel + 1..] {
-        if t.kind == Tk::Keyword && slice_eq_ic(input, t, b"from") {
-            return false;
+    let mut idx = sel + 1;
+    let first = loop {
+        match toks.get(idx) {
+            None => return false,
+            Some(t) => match t.kind {
+                Tk::Comment | Tk::VersionedComment => idx += 1,
+                Tk::Word if slice_eq_ic(input, t, b"all") || slice_eq_ic(input, t, b"distinct") => {
+                    idx += 1
+                }
+                _ => break *t,
+            },
         }
+    };
+    match first.kind {
+        Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::LParen => return true,
+        Tk::Op if input[first.start as usize..first.end as usize] == *b"*" => return true,
+        _ => {}
+    }
+    let column_head = matches!(first.kind, Tk::Word | Tk::Keyword | Tk::Union);
+    for t in &toks[idx + 1..] {
         match t.kind {
-            Tk::Comma | Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::Union => return true,
-            Tk::Op if input[t.start as usize..t.end as usize] == *b"*" => return true,
-            _ => {}
+            Tk::Comment | Tk::VersionedComment | Tk::LParen | Tk::RParen => {}
+            Tk::Comma => return true,
+            Tk::Keyword if slice_eq_ic(input, t, b"from") => return column_head,
+            _ => return false,
         }
     }
     false
@@ -849,6 +873,37 @@ fn breakout_operand_score(input: &[u8], ta: &Token, broke_out: bool) -> Option<u
         return Some(55);
     }
     None
+}
+
+fn breakout_into_comment(toks: &[Token]) -> bool {
+    toks.len() >= 2
+        && toks[0].kind == Tk::Str
+        && matches!(toks[1].kind, Tk::Comment | Tk::VersionedComment)
+}
+
+fn numeric_boolean_chain(input: &[u8], toks: &[Token]) -> bool {
+    let mut logic = 0usize;
+    let mut nums = 0usize;
+    let mut truthy = false;
+    let mut expect_operand = true;
+    for t in toks {
+        match t.kind {
+            Tk::LParen | Tk::RParen | Tk::Comment | Tk::VersionedComment => {}
+            Tk::Num if expect_operand => {
+                nums += 1;
+                if num_is_truthy(&input[t.start as usize..t.end as usize]) {
+                    truthy = true;
+                }
+                expect_operand = false;
+            }
+            Tk::Logic if !expect_operand => {
+                logic += 1;
+                expect_operand = true;
+            }
+            _ => return false,
+        }
+    }
+    !expect_operand && logic >= 2 && nums >= 3 && truthy
 }
 
 fn or_truthy_head(input: &[u8], toks: &[Token]) -> bool {

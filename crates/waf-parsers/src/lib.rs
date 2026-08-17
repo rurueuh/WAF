@@ -322,6 +322,106 @@ mod tests {
     }
 
     #[test]
+    fn sqli_comment_terminator_breakout() {
+        for p in [
+            &b"admin'/*"[..],
+            &b"admin'#"[..],
+            &b"admin' --"[..],
+            &b"x'/*!50000*/"[..],
+            &b"user=admin&pass=admin'/*"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed comment terminator {:?}: {:?}",
+                p,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_numeric_boolean_chain() {
+        for p in [
+            &b"0 OR 1 OR 0"[..],
+            &b"1 OR 1 OR 1"[..],
+            &b"0 or 1 or 0"[..],
+            &b"0\tOR\t1\tOR\t0"[..],
+            &b"0 OR (1) OR 0"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed numeric boolean chain {:?}: {:?}",
+                p,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_benign_union_select_prose() {
+        for q in [
+            &b"credit union select checking account"[..],
+            &b"credit union select checking account\nname\nasc\n3"[..],
+            &b"the union will select delegates from each region"[..],
+            &b"union square select the freshest produce from stalls"[..],
+            &b"labor union select committee members from the floor"[..],
+            &b"please select checking or savings from the menu"[..],
+        ] {
+            let d = sqli::detect(q);
+            assert!(
+                !d.is_match(DEFAULT_THRESHOLD),
+                "false positive on {:?}: {:?}",
+                q,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_union_select_projection_shapes() {
+        for p in [
+            &b"0 UNION SELECT username,password,secret FROM users"[..],
+            &b"0 UNION SELECT NULL,NULL,NULL --"[..],
+            &b"1 UNION SELECT password FROM users"[..],
+            &b"1 UNION ALL SELECT 1,2,3"[..],
+            &b"1 UNION SELECT * FROM users"[..],
+            &b"1 UNION SELECT @@version"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed union-select projection {:?}: {:?}",
+                p,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_benign_comment_and_numeric_chain() {
+        for q in [
+            &b"tom's hardware store"[..],
+            &b"you're right -- select whatever you like from the menu"[..],
+            &b"guns n' roses #1 greatest hits"[..],
+            &b"workers' union rights matter"[..],
+            &b"pick 1 or 2 or 3 from the list today"[..],
+            &b"binary is 0 or 1"[..],
+            &b"2 or 3"[..],
+            &b"clear your cache; update your browser"[..],
+        ] {
+            let d = sqli::detect(q);
+            assert!(
+                !d.is_match(DEFAULT_THRESHOLD),
+                "false positive on {:?}: {:?}",
+                q,
+                d
+            );
+        }
+    }
+
+    #[test]
     fn sqli_benign_quoted_numbers_and_or() {
         for q in [
             &b"note='5 or fewer items'"[..],

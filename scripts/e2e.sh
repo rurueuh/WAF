@@ -37,5 +37,11 @@ done
 echo "=== RED TEAM: attacks (direct vs WAF) ==="
 "$TB_BIN" attack --direct "http://$BACKEND_ADDR" --waf "http://$WAF_ADDR" --verbose
 
+echo "=== RED TEAM: SQLi volume suite (~1000 payloads, direct vs WAF) ==="
+"$TB_BIN" sqli --direct "http://$BACKEND_ADDR" --waf "http://$WAF_ADDR"
+
 echo "=== WHITE TEAM: benign traffic, false-positive check ==="
 "$TB_BIN" client --waf "http://$WAF_ADDR"
+
+echo "=== WHITE TEAM: benign volume suite (~1000 requests, false-positive check) ==="
+"$TB_BIN" benign --waf "http://$WAF_ADDR"
