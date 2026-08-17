@@ -525,14 +525,15 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detectio
         confidence += 50;
         signature = "sqli/versioned-comment";
     }
-    if mask & signals::COMMENT != 0
+    if mask & signals::TAUTOLOGY != 0
         && has_comment
         && line_comment_to_segment_end(input, toks)
         && structured
     {
         confidence += 35;
+        signature = "sqli/comment-terminator";
     }
-    if mask & signals::COMMENT != 0 && broke_out && breakout_into_comment(toks) {
+    if mask & signals::TAUTOLOGY != 0 && broke_out && breakout_into_comment(toks) {
         confidence += 55;
         signature = "sqli/comment-terminator";
     }

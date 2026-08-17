@@ -360,6 +360,31 @@ mod tests {
     }
 
     #[test]
+    fn sqli_comment_terminator_gated_under_tautology() {
+        for p in [
+            &b"admin'/*"[..],
+            &b"admin' --"[..],
+            &b"admin'#"[..],
+            &b"admin' -- comment"[..],
+        ] {
+            let taut = sqli::detect_masked(p, sqli::signals::TAUTOLOGY);
+            assert!(
+                taut.is_match(DEFAULT_THRESHOLD),
+                "tautology mask must catch comment terminator {:?}: {:?}",
+                p,
+                taut
+            );
+            let comment = sqli::detect_masked(p, sqli::signals::COMMENT);
+            assert!(
+                !comment.is_match(DEFAULT_THRESHOLD),
+                "comment mask must not block comment terminator {:?}: {:?}",
+                p,
+                comment
+            );
+        }
+    }
+
+    #[test]
     fn sqli_benign_union_select_prose() {
         for q in [
             &b"credit union select checking account"[..],
