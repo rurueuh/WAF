@@ -406,7 +406,16 @@ fn is_hard_danger_fn(w: &[u8]) -> bool {
             | b"group_concat"
             | b"unhex"
             | b"current_user"
+            | b"gtid_subset"
+            | b"json_keys"
+            | b"json_arrayagg"
+            | b"name_const"
+            | b"uuid_to_bin"
     )
+}
+
+fn is_hard_timing_fn(w: &[u8]) -> bool {
+    matches!(w, b"sleep" | b"benchmark" | b"pg_sleep")
 }
 
 fn is_soft_danger_fn(w: &[u8]) -> bool {
@@ -424,6 +433,31 @@ fn is_soft_danger_fn(w: &[u8]) -> bool {
             | b"version"
             | b"database"
     )
+}
+
+fn select_with_timing_call(input: &[u8], toks: &[Token]) -> bool {
+    let mut has_select = false;
+    let mut has_timing = false;
+    for t in toks {
+        match t.kind {
+            Tk::Keyword if slice_eq_ic(input, t, b"select") => has_select = true,
+            Tk::DangerFn if token_is_hard_timing_fn(input, t) => has_timing = true,
+            _ => {}
+        }
+    }
+    has_select && has_timing
+}
+
+fn token_is_hard_timing_fn(input: &[u8], t: &Token) -> bool {
+    let s = &input[t.start as usize..t.end as usize];
+    if s.len() >= KW_BUF {
+        return false;
+    }
+    let mut buf = [0u8; KW_BUF];
+    for (dst, &src) in buf.iter_mut().zip(s.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    is_hard_timing_fn(&buf[..s.len()])
 }
 
 fn token_is_hard_danger_fn(input: &[u8], t: &Token) -> bool {
@@ -564,6 +598,9 @@ fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool, stacked
     if stacked || breakout_is_structural(input, toks, broke_out) {
         return true;
     }
+    if select_with_timing_call(input, toks) {
+        return true;
+    }
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
             Tk::VersionedComment => return true,
@@ -633,12 +670,8 @@ fn hard_danger_call(input: &[u8], toks: &[Token], idx: usize) -> bool {
     }
     let prev = toks[idx - 1];
     match prev.kind {
-        Tk::Logic | Tk::Op => literal_operand_before(toks, idx - 1),
+        Tk::Logic | Tk::Op | Tk::Cmp => literal_operand_before(toks, idx - 1),
         Tk::Semi => true,
-        Tk::Cmp => matches!(
-            input.get(prev.start as usize),
-            Some(b'=') | Some(b'<') | Some(b'>') | Some(b'!')
-        ),
         Tk::Keyword => !slice_eq_ic(input, &prev, b"delay"),
         _ => false,
     }

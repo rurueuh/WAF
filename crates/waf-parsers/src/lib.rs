@@ -385,6 +385,66 @@ mod tests {
     }
 
     #[test]
+    fn sqli_time_based_extended_positions() {
+        for p in [
+            &b"1 RLIKE SLEEP(5)"[..],
+            &b"1 AND (SELECT 1337 FROM (SELECT(SLEEP(10))) x)"[..],
+            &b"1 AND IF(ASCII(SUBSTRING((SELECT USER()),1,1))>=100,1,SLEEP(3))"[..],
+            &b"admin' RLIKE SLEEP(5)-- "[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed time-based {:?}: {:?}",
+                p,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_error_based_functions() {
+        for p in [
+            &b"1 AND GTID_SUBSET(CONCAT(0x7e,(SELECT version()),0x7e),1337)"[..],
+            &b"1 AND JSON_KEYS((SELECT CONVERT((SELECT CONCAT(0x7e,version())) USING utf8)))"[..],
+            &b"1 AND UUID_TO_BIN(version())"[..],
+            &b"1 AND (SELECT * FROM (SELECT NAME_CONST(version(),1),NAME_CONST(version(),1))x)"[..],
+            &b"0 UNION SELECT json_arrayagg(concat_ws(0x3a,table_schema,table_name)) FROM information_schema.tables"[..],
+        ] {
+            let d = sqli::detect(p);
+            assert!(
+                d.is_match(DEFAULT_THRESHOLD),
+                "missed error-based function {:?}: {:?}",
+                p,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn sqli_benign_sleep_and_benchmark_prose() {
+        for q in [
+            &b"eat, sleep(8), repeat daily"[..],
+            &b"print(sleep(1000)) in the loop"[..],
+            &b"while(sleep(500)) retry"[..],
+            &b"you need food and sleep(8) daily"[..],
+            &b"work hard and sleep(8) well"[..],
+            &b"diet or sleep(8) matters most"[..],
+            &b"benchmark(results)"[..],
+            &b"group_concat(names)"[..],
+            &b"select the best plan for me"[..],
+        ] {
+            let d = sqli::detect(q);
+            assert!(
+                !d.is_match(DEFAULT_THRESHOLD),
+                "false positive on {:?}: {:?}",
+                q,
+                d
+            );
+        }
+    }
+
+    #[test]
     fn sqli_benign_union_select_prose() {
         for q in [
             &b"credit union select checking account"[..],
