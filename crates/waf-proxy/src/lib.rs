@@ -1,4 +1,5 @@
 pub mod authz;
+pub mod block;
 pub mod error;
 pub mod metrics;
 pub mod pipeline;

@@ -1,7 +1,8 @@
+use crate::block;
 use crate::error::ProxyError;
 use crate::metrics::Metrics;
 use crate::pipeline::{http_version, would_block};
-use crate::proxy::{block_response, status_response};
+use crate::proxy::status_response;
 use bytes::{Bytes, BytesMut};
 use http::request::Parts;
 use http::{Method, StatusCode};
@@ -32,16 +33,24 @@ pub struct AuthzEngine {
     config: EngineConfig,
     disabled: Arc<[u32]>,
     metrics: Arc<Metrics>,
+    block_page: Arc<str>,
 }
 
 impl AuthzEngine {
-    pub fn new(program: Program, source: String, config: EngineConfig, disabled: Vec<u32>) -> Self {
+    pub fn new(
+        program: Program,
+        source: String,
+        config: EngineConfig,
+        disabled: Vec<u32>,
+        block_page: Option<String>,
+    ) -> Self {
         Self {
             program: Arc::new(program),
             source: Arc::from(source),
             config,
             disabled: Arc::from(disabled),
             metrics: Arc::new(Metrics::default()),
+            block_page: Arc::from(block_page.unwrap_or_else(|| block::DEFAULT_PAGE.to_owned())),
         }
     }
 
@@ -254,6 +263,11 @@ async fn check(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<By
             .record_hit(&host, hit.rule_id, rule_name(&engine.program, hit.rule_id));
     }
 
+    let request_id = if verdict.hits.is_empty() {
+        String::new()
+    } else {
+        block::request_id()
+    };
     if !verdict.hits.is_empty() {
         let first = verdict.hits.first().map(|h| h.rule_id).unwrap_or(0);
         let rules = verdict
@@ -272,6 +286,7 @@ async fn check(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<By
         };
         tracing::info!(
             event,
+            request_id = %request_id,
             host = %host,
             client = %lossy(&fwd.client),
             method = %lossy(&fwd.method),
@@ -286,7 +301,12 @@ async fn check(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<By
     }
 
     if blocked {
-        return block_response(&verdict);
+        return block::block_response(
+            &request_id,
+            &host,
+            block::wants_json(&parts.headers),
+            &engine.block_page,
+        );
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -718,6 +738,7 @@ mod tests {
             RULES.to_owned(),
             EngineConfig::default(),
             Vec::new(),
+            None,
         );
         let dup = r#"rule "mine" { id 942100 when path == "/x" { block } }"#;
         assert!(engine.compile_combined(dup).is_err());

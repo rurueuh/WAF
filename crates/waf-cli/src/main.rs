@@ -81,6 +81,8 @@ struct ServeArgs {
     disable: Vec<u32>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    #[arg(long)]
+    block_page: Option<PathBuf>,
 }
 
 #[derive(Parser)]
@@ -101,6 +103,8 @@ struct AuthzArgs {
     disable: Vec<u32>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+    #[arg(long)]
+    block_page: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -244,7 +248,8 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         .parse()
         .with_context(|| format!("invalid listen address '{}'", args.listen))?;
 
-    let engine = waf_proxy::WafEngine::new(program, config, args.upstream);
+    let block_page = load_block_page(args.block_page.as_deref())?;
+    let engine = waf_proxy::WafEngine::new(program, config, args.upstream, block_page);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -267,7 +272,8 @@ fn cmd_authz(args: AuthzArgs) -> Result<()> {
         .parse()
         .with_context(|| format!("invalid listen address '{}'", args.listen))?;
 
-    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable);
+    let block_page = load_block_page(args.block_page.as_deref())?;
+    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable, block_page);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -320,5 +326,16 @@ fn dump(program: &Program) {
             rule.action,
             rule.score
         );
+    }
+}
+
+fn load_block_page(path: Option<&Path>) -> Result<Option<String>> {
+    match path {
+        Some(p) => {
+            let text = std::fs::read_to_string(p)
+                .with_context(|| format!("reading block page {}", p.display()))?;
+            Ok(Some(text))
+        }
+        None => Ok(None),
     }
 }

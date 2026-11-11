@@ -1,3 +1,4 @@
+use crate::block;
 use crate::error::ProxyError;
 use crate::pipeline::{self, Inspected, Outcome};
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use waf_core::{EngineConfig, Mode, Program, Verdict};
+use waf_core::{EngineConfig, Mode, Program};
 
 #[derive(Clone)]
 pub struct WafEngine {
@@ -22,10 +23,16 @@ pub struct WafEngine {
     config: EngineConfig,
     upstream_base: Arc<str>,
     client: Client<HttpConnector, Full<Bytes>>,
+    block_page: Arc<str>,
 }
 
 impl WafEngine {
-    pub fn new(program: Program, config: EngineConfig, upstream_base: impl Into<String>) -> Self {
+    pub fn new(
+        program: Program,
+        config: EngineConfig,
+        upstream_base: impl Into<String>,
+        block_page: Option<String>,
+    ) -> Self {
         let base = upstream_base.into().trim_end_matches('/').to_string();
         let client = Client::builder(TokioExecutor::new()).build_http();
         Self {
@@ -33,6 +40,7 @@ impl WafEngine {
             config,
             upstream_base: Arc::from(base),
             client,
+            block_page: Arc::from(block_page.unwrap_or_else(|| block::DEFAULT_PAGE.to_owned())),
         }
     }
 
@@ -71,6 +79,13 @@ async fn handle(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let host = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let json = block::wants_json(req.headers());
 
     match pipeline::inspect(&engine.program, engine.config, peer, req).await {
         Ok(Outcome::Allow(inspected)) => {
@@ -87,15 +102,23 @@ async fn handle(
             Ok(forward(&engine, *inspected).await)
         }
         Ok(Outcome::Block(verdict)) => {
+            let request_id = block::request_id();
             tracing::info!(
+                request_id = %request_id,
                 %peer,
                 %method,
                 %path,
                 rule = verdict.hits.first().map(|h| h.rule_id).unwrap_or(0),
+                rules = %verdict.hits.iter().map(|h| h.rule_id.to_string()).collect::<Vec<_>>().join(","),
                 score = verdict.anomaly_score,
                 "request blocked"
             );
-            Ok(block_response(&verdict))
+            Ok(block::block_response(
+                &request_id,
+                &host,
+                json,
+                &engine.block_page,
+            ))
         }
         Err(ProxyError::BodyTooLarge { limit }) => Ok(status_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -160,23 +183,6 @@ async fn forward(engine: &WafEngine, inspected: Inspected) -> Response<Full<Byte
             status_response(StatusCode::BAD_GATEWAY, "{\"error\":\"upstream\"}\n")
         }
     }
-}
-
-pub(crate) fn block_response(verdict: &Verdict) -> Response<Full<Bytes>> {
-    let rule_id = verdict.hits.first().map(|h| h.rule_id).unwrap_or(0);
-    let body = format!(
-        "{{\"blocked\":true,\"rule_id\":{},\"anomaly_score\":{},\"hit_count\":{}}}\n",
-        rule_id,
-        verdict.anomaly_score,
-        verdict.hits.len()
-    );
-    Response::builder()
-        .status(StatusCode::FORBIDDEN)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header("x-waf-status", "block")
-        .header("x-waf-rule", rule_id.to_string())
-        .body(Full::new(Bytes::from(body)))
-        .expect("static block response")
 }
 
 pub(crate) fn status_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
