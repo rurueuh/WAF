@@ -1,0 +1,734 @@
+use crate::error::ProxyError;
+use crate::metrics::Metrics;
+use crate::pipeline::{http_version, would_block};
+use crate::proxy::{block_response, status_response};
+use bytes::{Bytes, BytesMut};
+use http::request::Parts;
+use http::{Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use waf_core::{
+    EngineConfig, ExecutionContext, Mode, Phase, Program, RequestView, RuleMeta, Verdict,
+};
+use waf_dsl::DslError;
+
+const TOOL_BODY_LIMIT: usize = 1024 * 1024;
+const LOGGED_URI_LIMIT: usize = 512;
+
+#[derive(Clone)]
+pub struct AuthzEngine {
+    program: Arc<Program>,
+    source: Arc<str>,
+    config: EngineConfig,
+    disabled: Arc<[u32]>,
+    metrics: Arc<Metrics>,
+}
+
+impl AuthzEngine {
+    pub fn new(program: Program, source: String, config: EngineConfig, disabled: Vec<u32>) -> Self {
+        Self {
+            program: Arc::new(program),
+            source: Arc::from(source),
+            config,
+            disabled: Arc::from(disabled),
+            metrics: Arc::new(Metrics::default()),
+        }
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub fn config(&self) -> EngineConfig {
+        self.config
+    }
+
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    fn compile_combined(&self, custom: &str) -> Result<Program, DslError> {
+        waf_dsl::parse(custom)?;
+        let mut src = String::with_capacity(self.source.len() + custom.len() + 1);
+        src.push_str(&self.source);
+        src.push('\n');
+        src.push_str(custom);
+        waf_dsl::compile_str_filtered(&src, self.config.detector_threshold as i64, &self.disabled)
+    }
+}
+
+pub async fn serve_authz(addr: SocketAddr, engine: AuthzEngine) -> Result<(), ProxyError> {
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!(
+        listen = %addr,
+        rules = engine.program.rules.len(),
+        mode = mode_label(engine.config.mode),
+        "waf-authz listening"
+    );
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let io = TokioIo::new(stream);
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |req| handle(engine.clone(), req));
+            if let Err(err) = auto::Builder::new(TokioExecutor::new())
+                .serve_connection(io, service)
+                .await
+            {
+                tracing::debug!(error = %err, "connection terminated");
+            }
+        });
+    }
+}
+
+async fn handle(
+    engine: AuthzEngine,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let response = match (method, path.as_str()) {
+        (Method::GET, "/healthz") => text_response(StatusCode::OK, "ok\n"),
+        (Method::GET, "/metrics") => text_response(StatusCode::OK, &engine.metrics.render()),
+        (Method::GET, "/rules") => text_response(StatusCode::OK, &engine.source),
+        (Method::POST, "/validate") => validate(&engine, req).await,
+        (Method::POST, "/scan") => scan(&engine, req).await,
+        (_, p) if p == "/check" || p.starts_with("/check/") => check(&engine, req).await,
+        _ => status_response(StatusCode::NOT_FOUND, "{\"error\":\"not found\"}\n"),
+    };
+    Ok(response)
+}
+
+pub struct Forwarded {
+    pub method: Bytes,
+    pub uri: Bytes,
+    pub host: Bytes,
+    pub scheme: Bytes,
+    pub client: Bytes,
+}
+
+impl Forwarded {
+    pub fn from_parts(parts: &Parts) -> Self {
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .map(|v| Bytes::copy_from_slice(v.as_bytes()))
+        };
+        let method = header("x-forwarded-method")
+            .unwrap_or_else(|| Bytes::copy_from_slice(parts.method.as_str().as_bytes()));
+        let uri = header("x-forwarded-uri").unwrap_or_else(|| {
+            parts
+                .uri
+                .path_and_query()
+                .map(|pq| Bytes::copy_from_slice(pq.as_str().as_bytes()))
+                .unwrap_or_else(|| Bytes::from_static(b"/"))
+        });
+        let host = header("x-forwarded-host")
+            .or_else(|| header("host"))
+            .unwrap_or_default();
+        let scheme = header("x-forwarded-proto").unwrap_or_else(|| Bytes::from_static(b"https"));
+        let client = header("x-forwarded-for")
+            .map(|v| {
+                let first = v.split(|&b| b == b',').next().unwrap_or(&[]);
+                Bytes::copy_from_slice(first.trim_ascii())
+            })
+            .unwrap_or_default();
+        Self {
+            method,
+            uri,
+            host,
+            scheme,
+            client,
+        }
+    }
+}
+
+pub fn forwarded_view(parts: &Parts, fwd: &Forwarded, body: Bytes) -> RequestView {
+    let mut builder = RequestView::builder()
+        .method(fwd.method.clone())
+        .target(fwd.uri.clone())
+        .version(http_version(parts.version))
+        .host(fwd.host.clone())
+        .scheme(fwd.scheme.clone())
+        .remote_addr(fwd.client.clone());
+    for (name, value) in parts.headers.iter() {
+        if *name == http::header::HOST {
+            continue;
+        }
+        builder = builder.header(
+            Bytes::copy_from_slice(name.as_str().as_bytes()),
+            Bytes::copy_from_slice(value.as_bytes()),
+        );
+    }
+    builder.body(body).build()
+}
+
+pub fn evaluate_head(
+    program: &Program,
+    config: EngineConfig,
+    parts: &Parts,
+    fwd: &Forwarded,
+) -> Verdict {
+    let ctx = ExecutionContext::new(forwarded_view(parts, fwd, Bytes::new()), config);
+    let mut verdict = Verdict::default();
+    let enforce = config.mode == Mode::Enforce;
+    program.execute_into(Phase::Uri, &ctx, &mut verdict);
+    if enforce && verdict.is_blocking() {
+        return verdict;
+    }
+    program.execute_into(Phase::Headers, &ctx, &mut verdict);
+    verdict
+}
+
+pub fn evaluate_body(
+    program: &Program,
+    config: EngineConfig,
+    parts: &Parts,
+    fwd: &Forwarded,
+    body: Bytes,
+    verdict: &mut Verdict,
+) {
+    let ctx = ExecutionContext::new(forwarded_view(parts, fwd, body), config);
+    program.execute_into(Phase::Body, &ctx, verdict);
+    verdict.apply_anomaly_threshold(config.anomaly_block_threshold);
+}
+
+async fn check(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let suffix = req
+        .uri()
+        .path()
+        .trim_start_matches("/check")
+        .trim_start_matches('/')
+        .to_owned();
+    let mode = match suffix.as_str() {
+        "" => engine.config.mode,
+        "monitor" => Mode::Monitor,
+        "enforce" => Mode::Enforce,
+        _ => return status_response(StatusCode::NOT_FOUND, "{\"error\":\"unknown mode\"}\n"),
+    };
+    let mut config = engine.config;
+    config.mode = mode;
+    let enforce = mode == Mode::Enforce;
+
+    let (parts, incoming) = req.into_parts();
+    let fwd = Forwarded::from_parts(&parts);
+    let mut verdict = evaluate_head(&engine.program, config, &parts, &fwd);
+    if !(enforce && verdict.is_blocking()) {
+        let body = match buffer_prefix(incoming, config.max_body_inspect).await {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(error = %err, "forwarded body read failed");
+                return status_response(StatusCode::BAD_REQUEST, "{\"error\":\"body\"}\n");
+            }
+        };
+        evaluate_body(&engine.program, config, &parts, &fwd, body, &mut verdict);
+    }
+
+    let blocked = enforce && verdict.is_blocking();
+    let flagged = would_block(&verdict);
+    let decision = if blocked {
+        "block"
+    } else if flagged {
+        "monitor"
+    } else {
+        "allow"
+    };
+    let host = lossy(&fwd.host);
+    engine
+        .metrics
+        .record_request(&host, mode_label(mode), decision);
+    for hit in &verdict.hits {
+        engine
+            .metrics
+            .record_hit(&host, hit.rule_id, rule_name(&engine.program, hit.rule_id));
+    }
+
+    if !verdict.hits.is_empty() {
+        let first = verdict.hits.first().map(|h| h.rule_id).unwrap_or(0);
+        let rules = verdict
+            .hits
+            .iter()
+            .map(|h| h.rule_id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let uri = truncate(&lossy(&fwd.uri), LOGGED_URI_LIMIT);
+        let event = if blocked {
+            "block"
+        } else if flagged {
+            "monitor"
+        } else {
+            "hit"
+        };
+        tracing::info!(
+            event,
+            host = %host,
+            client = %lossy(&fwd.client),
+            method = %lossy(&fwd.method),
+            uri = %uri,
+            rule = first,
+            rule_name = rule_name(&engine.program, first),
+            rules = %rules,
+            score = verdict.anomaly_score,
+            mode = mode_label(mode),
+            "waf decision"
+        );
+    }
+
+    if blocked {
+        return block_response(&verdict);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("x-waf-status", "pass")
+        .header("x-waf-score", verdict.anomaly_score.to_string())
+        .body(Full::new(Bytes::new()))
+        .expect("static pass response")
+}
+
+#[derive(Serialize)]
+struct RuleInfo {
+    id: u32,
+    name: String,
+    phase: &'static str,
+    severity: String,
+    action: String,
+    score: i32,
+    msg: String,
+    tags: Vec<String>,
+}
+
+impl From<&RuleMeta> for RuleInfo {
+    fn from(r: &RuleMeta) -> Self {
+        Self {
+            id: r.id,
+            name: r.name.clone(),
+            phase: r.phase.name(),
+            severity: format!("{:?}", r.severity).to_ascii_lowercase(),
+            action: format!("{:?}", r.action).to_ascii_lowercase(),
+            score: r.score,
+            msg: r.message.clone(),
+            tags: r.tags.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ValidateResponse {
+    ok: bool,
+    rules: Vec<RuleInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn validate(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let custom = match read_text(req.into_body()).await {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    match engine.compile_combined(&custom) {
+        Ok(program) => {
+            let base: HashSet<u32> = engine.program.rules.iter().map(|r| r.id).collect();
+            let rules = program
+                .rules
+                .iter()
+                .filter(|r| !base.contains(&r.id))
+                .map(RuleInfo::from)
+                .collect();
+            json_response(
+                StatusCode::OK,
+                &ValidateResponse {
+                    ok: true,
+                    rules,
+                    error: None,
+                },
+            )
+        }
+        Err(err) => json_response(
+            StatusCode::BAD_REQUEST,
+            &ValidateResponse {
+                ok: false,
+                rules: Vec::new(),
+                error: Some(err.to_string()),
+            },
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanRequest {
+    #[serde(default)]
+    rules: String,
+    #[serde(default = "default_method")]
+    method: String,
+    #[serde(default = "default_uri")]
+    uri: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    body: String,
+}
+
+fn default_method() -> String {
+    "GET".to_owned()
+}
+
+fn default_uri() -> String {
+    "/".to_owned()
+}
+
+#[derive(Serialize)]
+struct HitInfo {
+    id: u32,
+    name: String,
+    action: String,
+    severity: String,
+    score: i32,
+    msg: String,
+}
+
+#[derive(Serialize)]
+struct ScanResponse {
+    decision: &'static str,
+    anomaly_score: i32,
+    hits: Vec<HitInfo>,
+}
+
+async fn scan(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let raw = match read_text(req.into_body()).await {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    let scan: ScanRequest = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return status_response(
+                StatusCode::BAD_REQUEST,
+                &format!("{{\"error\":{}}}\n", serde_json::json!(err.to_string())),
+            )
+        }
+    };
+    let program: Arc<Program> = if scan.rules.trim().is_empty() {
+        engine.program.clone()
+    } else {
+        match engine.compile_combined(&scan.rules) {
+            Ok(p) => Arc::new(p),
+            Err(err) => {
+                return status_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{{\"error\":{}}}\n", serde_json::json!(err.to_string())),
+                )
+            }
+        }
+    };
+    let mut builder = RequestView::builder()
+        .method(Bytes::from(scan.method.into_bytes()))
+        .target(Bytes::from(scan.uri.into_bytes()))
+        .host(Bytes::from(scan.host.into_bytes()))
+        .scheme(Bytes::from_static(b"https"))
+        .remote_addr(Bytes::from(scan.client.into_bytes()));
+    for (name, value) in &scan.headers {
+        builder = builder.header(
+            Bytes::copy_from_slice(name.to_ascii_lowercase().as_bytes()),
+            Bytes::copy_from_slice(value.as_bytes()),
+        );
+    }
+    let view = builder.body(Bytes::from(scan.body.into_bytes())).build();
+    let mut config = engine.config;
+    config.mode = Mode::Monitor;
+    let ctx = ExecutionContext::new(view, config);
+    let verdict = program.evaluate(&ctx);
+    let hits = verdict
+        .hits
+        .iter()
+        .map(|h| {
+            let meta = program.rules.iter().find(|r| r.id == h.rule_id);
+            HitInfo {
+                id: h.rule_id,
+                name: meta.map(|m| m.name.clone()).unwrap_or_default(),
+                action: format!("{:?}", h.action).to_ascii_lowercase(),
+                severity: format!("{:?}", h.severity).to_ascii_lowercase(),
+                score: h.score,
+                msg: meta.map(|m| m.message.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        &ScanResponse {
+            decision: if would_block(&verdict) {
+                "block"
+            } else {
+                "allow"
+            },
+            anomaly_score: verdict.anomaly_score,
+            hits,
+        },
+    )
+}
+
+async fn read_text(body: Incoming) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let bytes = buffer_strict(body, TOOL_BODY_LIMIT)
+        .await
+        .map_err(|err| match err {
+            ProxyError::BodyTooLarge { limit } => Box::new(status_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!("{{\"error\":\"body exceeds {limit} bytes\"}}\n"),
+            )),
+            _ => Box::new(status_response(
+                StatusCode::BAD_REQUEST,
+                "{\"error\":\"body\"}\n",
+            )),
+        })?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        Box::new(status_response(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":\"body is not utf-8\"}\n",
+        ))
+    })
+}
+
+async fn buffer_strict(mut body: Incoming, limit: usize) -> Result<Bytes, ProxyError> {
+    let mut buf = BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| ProxyError::Body(e.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len() + data.len() > limit {
+                return Err(ProxyError::BodyTooLarge { limit });
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+async fn buffer_prefix(mut body: Incoming, limit: usize) -> Result<Bytes, ProxyError> {
+    let mut buf = BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| ProxyError::Body(e.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            let room = limit.saturating_sub(buf.len());
+            if data.len() >= room {
+                buf.extend_from_slice(&data[..room]);
+                break;
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+fn rule_name(program: &Program, id: u32) -> &str {
+    program
+        .rules
+        .iter()
+        .find(|r| r.id == id)
+        .map(|r| r.name.as_str())
+        .unwrap_or("")
+}
+
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Enforce => "enforce",
+        Mode::Monitor => "monitor",
+    }
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn text_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(body.to_owned())))
+        .expect("static text response")
+}
+
+fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("static json response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waf_core::Decision;
+
+    const RULES: &str = r#"
+        rule "sqli-query" {
+            id 942100
+            phase uri
+            severity critical
+            when sqli(param_values(query)) { block score 10 }
+        }
+        rule "sqli-body" {
+            id 942101
+            phase body
+            severity critical
+            when sqli(param_values(body)) { block score 10 }
+        }
+        rule "internal-only" {
+            id 950101
+            phase uri
+            severity high
+            when path startswith "/admin" and not remote_addr startswith "10." { block }
+        }
+    "#;
+
+    fn parts(headers: &[(&str, &str)]) -> Parts {
+        let mut b = Request::builder().method("POST").uri("/check");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(()).unwrap().into_parts().0
+    }
+
+    fn program() -> Program {
+        waf_dsl::compile_str(RULES).unwrap()
+    }
+
+    #[test]
+    fn rebuilds_request_from_forwarded_headers() {
+        let p = parts(&[
+            ("x-forwarded-method", "GET"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "app.example"),
+            ("x-forwarded-uri", "/search?q=hello"),
+            ("x-forwarded-for", "203.0.113.9, 10.0.0.1"),
+            ("user-agent", "curl/8"),
+        ]);
+        let fwd = Forwarded::from_parts(&p);
+        let view = forwarded_view(&p, &fwd, Bytes::new());
+        assert_eq!(view.method(), b"GET");
+        assert_eq!(view.path(), b"/search");
+        assert_eq!(view.query(), b"q=hello");
+        assert_eq!(view.host(), b"app.example");
+        assert_eq!(view.scheme(), b"https");
+        assert_eq!(view.remote_addr(), b"203.0.113.9");
+        assert_eq!(view.user_agent(), Some(&b"curl/8"[..]));
+    }
+
+    #[test]
+    fn blocks_in_uri_phase_without_body() {
+        let p = parts(&[
+            ("x-forwarded-method", "GET"),
+            ("x-forwarded-uri", "/p?id=1%27%20OR%201%3D1"),
+        ]);
+        let fwd = Forwarded::from_parts(&p);
+        let verdict = evaluate_head(&program(), EngineConfig::default(), &p, &fwd);
+        assert_eq!(verdict.decision, Decision::Block);
+        assert_eq!(verdict.hits[0].rule_id, 942100);
+    }
+
+    #[test]
+    fn blocks_in_body_phase() {
+        let p = parts(&[
+            ("x-forwarded-method", "POST"),
+            ("x-forwarded-uri", "/login"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ]);
+        let fwd = Forwarded::from_parts(&p);
+        let prog = program();
+        let cfg = EngineConfig::default();
+        let mut verdict = evaluate_head(&prog, cfg, &p, &fwd);
+        assert_eq!(verdict.decision, Decision::Allow);
+        let body = Bytes::from_static(b"user=admin%27+OR+1%3D1--&pass=x");
+        evaluate_body(&prog, cfg, &p, &fwd, body, &mut verdict);
+        assert_eq!(verdict.decision, Decision::Block);
+        assert_eq!(verdict.hits[0].rule_id, 942101);
+    }
+
+    #[test]
+    fn monitor_mode_reports_but_does_not_block() {
+        let p = parts(&[
+            ("x-forwarded-method", "GET"),
+            ("x-forwarded-uri", "/p?id=1%27%20OR%201%3D1"),
+        ]);
+        let fwd = Forwarded::from_parts(&p);
+        let cfg = EngineConfig {
+            mode: Mode::Monitor,
+            ..EngineConfig::default()
+        };
+        let prog = program();
+        let mut verdict = evaluate_head(&prog, cfg, &p, &fwd);
+        evaluate_body(&prog, cfg, &p, &fwd, Bytes::new(), &mut verdict);
+        assert_eq!(verdict.decision, Decision::Allow);
+        assert!(would_block(&verdict));
+    }
+
+    #[test]
+    fn client_ip_rules_see_forwarded_for() {
+        let prog = program();
+        let cfg = EngineConfig::default();
+        let internal = parts(&[
+            ("x-forwarded-uri", "/admin"),
+            ("x-forwarded-for", "10.42.0.5"),
+        ]);
+        let fwd = Forwarded::from_parts(&internal);
+        assert_eq!(
+            evaluate_head(&prog, cfg, &internal, &fwd).decision,
+            Decision::Allow
+        );
+        let external = parts(&[
+            ("x-forwarded-uri", "/admin"),
+            ("x-forwarded-for", "203.0.113.9"),
+        ]);
+        let fwd = Forwarded::from_parts(&external);
+        assert_eq!(
+            evaluate_head(&prog, cfg, &external, &fwd).decision,
+            Decision::Block
+        );
+    }
+
+    #[test]
+    fn combined_compile_rejects_duplicate_ids() {
+        let engine = AuthzEngine::new(
+            program(),
+            RULES.to_owned(),
+            EngineConfig::default(),
+            Vec::new(),
+        );
+        let dup = r#"rule "mine" { id 942100 when path == "/x" { block } }"#;
+        assert!(engine.compile_combined(dup).is_err());
+        let ok = r#"rule "mine" { id 1000001 when path == "/x" { block } }"#;
+        assert!(engine.compile_combined(ok).is_ok());
+    }
+
+    #[test]
+    fn disabled_rules_are_dropped() {
+        let prog = waf_dsl::compile_str_filtered(RULES, 50, &[942100]).unwrap();
+        assert!(prog.rules.iter().all(|r| r.id != 942100));
+        assert_eq!(prog.rules.len(), 2);
+    }
+}

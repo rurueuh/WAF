@@ -5,7 +5,7 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{Expr, Rule, RuleSet};
-pub use compiler::{compile, compile_with};
+pub use compiler::{compile, compile_filtered, compile_with};
 pub use error::DslError;
 
 pub fn parse(src: &str) -> Result<RuleSet, DslError> {
@@ -44,6 +44,15 @@ pub fn parse(src: &str) -> Result<RuleSet, DslError> {
 pub fn compile_str(src: &str) -> Result<waf_core::Program, DslError> {
     let ruleset = parse(src)?;
     compile(&ruleset)
+}
+
+pub fn compile_str_filtered(
+    src: &str,
+    detector_threshold: i64,
+    disabled: &[u32],
+) -> Result<waf_core::Program, DslError> {
+    let ruleset = parse(src)?;
+    compile_filtered(&ruleset, detector_threshold, disabled)
 }
 
 #[cfg(test)]

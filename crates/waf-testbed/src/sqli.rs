@@ -49,9 +49,7 @@ impl Vector {
                 "/api/login".to_string(),
                 Some(format!("user={}&pass=x", enc(payload))),
             ),
-            Vector::ProductIdQuery => {
-                ("GET", format!("/api/products?id={}", enc(payload)), None)
-            }
+            Vector::ProductIdQuery => ("GET", format!("/api/products?id={}", enc(payload)), None),
             Vector::ProductIdBody => (
                 "POST",
                 "/api/products".to_string(),

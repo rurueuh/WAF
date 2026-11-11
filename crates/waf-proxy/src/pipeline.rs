@@ -5,7 +5,9 @@ use http::Version;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use std::net::SocketAddr;
-use waf_core::{EngineConfig, ExecutionContext, HttpVersion, Phase, Program, RequestView, Verdict};
+use waf_core::{
+    Action, EngineConfig, ExecutionContext, HttpVersion, Mode, Phase, Program, RequestView, Verdict,
+};
 
 pub struct Inspected {
     pub parts: Parts,
@@ -25,17 +27,18 @@ pub async fn inspect(
     req: hyper::Request<Incoming>,
 ) -> Result<Outcome, ProxyError> {
     let (parts, incoming) = req.into_parts();
+    let enforce = config.mode == Mode::Enforce;
 
     let pre_view = build_view(&parts, Bytes::new(), peer);
     let pre_ctx = ExecutionContext::new(pre_view, config);
     let mut verdict = Verdict::default();
 
     program.execute_into(Phase::Uri, &pre_ctx, &mut verdict);
-    if verdict.is_blocking() {
+    if enforce && verdict.is_blocking() {
         return Ok(Outcome::Block(verdict));
     }
     program.execute_into(Phase::Headers, &pre_ctx, &mut verdict);
-    if verdict.is_blocking() {
+    if enforce && verdict.is_blocking() {
         return Ok(Outcome::Block(verdict));
     }
     drop(pre_ctx);
@@ -48,7 +51,7 @@ pub async fn inspect(
     verdict.apply_anomaly_threshold(config.anomaly_block_threshold);
     drop(body_ctx);
 
-    if verdict.is_blocking() {
+    if enforce && verdict.is_blocking() {
         return Ok(Outcome::Block(verdict));
     }
 
@@ -59,6 +62,23 @@ pub async fn inspect(
     })))
 }
 
+pub fn would_block(verdict: &Verdict) -> bool {
+    verdict.is_blocking()
+        || verdict
+            .hits
+            .iter()
+            .any(|h| matches!(h.action, Action::Block | Action::Drop))
+}
+
+pub(crate) fn http_version(version: Version) -> HttpVersion {
+    match version {
+        Version::HTTP_10 => HttpVersion::Http10,
+        Version::HTTP_2 => HttpVersion::Http2,
+        Version::HTTP_3 => HttpVersion::Http3,
+        _ => HttpVersion::Http11,
+    }
+}
+
 fn build_view(parts: &Parts, body: Bytes, peer: SocketAddr) -> RequestView {
     let method = Bytes::copy_from_slice(parts.method.as_str().as_bytes());
     let target = parts
@@ -66,12 +86,6 @@ fn build_view(parts: &Parts, body: Bytes, peer: SocketAddr) -> RequestView {
         .path_and_query()
         .map(|pq| Bytes::copy_from_slice(pq.as_str().as_bytes()))
         .unwrap_or_else(|| Bytes::from_static(b"/"));
-    let version = match parts.version {
-        Version::HTTP_10 => HttpVersion::Http10,
-        Version::HTTP_2 => HttpVersion::Http2,
-        Version::HTTP_3 => HttpVersion::Http3,
-        _ => HttpVersion::Http11,
-    };
     let host = parts
         .headers
         .get(http::header::HOST)
@@ -92,7 +106,7 @@ fn build_view(parts: &Parts, body: Bytes, peer: SocketAddr) -> RequestView {
     let mut builder = RequestView::builder()
         .method(method)
         .target(target)
-        .version(version)
+        .version(http_version(parts.version))
         .host(host)
         .scheme(scheme)
         .remote_addr(Bytes::from(peer.ip().to_string()));

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::{Path, PathBuf};
 use waf_core::bytes::Bytes;
 use waf_core::{Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, RequestView};
 
@@ -8,7 +8,7 @@ use waf_core::{Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, R
 #[command(
     name = "waf",
     version,
-    about = "WAF engine: compiler, scanner and L7 proxy"
+    about = "WAF engine: compiler, scanner, L7 proxy and forward-auth service"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -20,18 +20,29 @@ enum Command {
     Check(CheckArgs),
     Scan(ScanArgs),
     Serve(ServeArgs),
+    Authz(AuthzArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
 }
 
 #[derive(Parser)]
 struct CheckArgs {
-    rules: PathBuf,
+    #[arg(required = true, num_args = 1..)]
+    rules: Vec<PathBuf>,
     #[arg(long)]
     dump: bool,
+    #[arg(long, value_delimiter = ',')]
+    disable: Vec<u32>,
 }
 
 #[derive(Parser)]
 struct ScanArgs {
-    rules: PathBuf,
+    #[arg(required = true, num_args = 1..)]
+    rules: Vec<PathBuf>,
     #[arg(long, default_value = "GET")]
     method: String,
     #[arg(long, default_value = "/")]
@@ -46,11 +57,14 @@ struct ScanArgs {
     threshold: Option<u8>,
     #[arg(long)]
     anomaly: Option<i32>,
+    #[arg(long, value_delimiter = ',')]
+    disable: Vec<u32>,
 }
 
 #[derive(Parser)]
 struct ServeArgs {
-    rules: PathBuf,
+    #[arg(required = true, num_args = 1..)]
+    rules: Vec<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8080")]
     listen: String,
     #[arg(long)]
@@ -63,6 +77,30 @@ struct ServeArgs {
     anomaly: Option<i32>,
     #[arg(long)]
     max_body: Option<usize>,
+    #[arg(long, value_delimiter = ',')]
+    disable: Vec<u32>,
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    log_format: LogFormat,
+}
+
+#[derive(Parser)]
+struct AuthzArgs {
+    #[arg(required = true, num_args = 1..)]
+    rules: Vec<PathBuf>,
+    #[arg(long, default_value = "0.0.0.0:8080")]
+    listen: String,
+    #[arg(long)]
+    monitor: bool,
+    #[arg(long)]
+    threshold: Option<u8>,
+    #[arg(long)]
+    anomaly: Option<i32>,
+    #[arg(long)]
+    max_body: Option<usize>,
+    #[arg(long, value_delimiter = ',')]
+    disable: Vec<u32>,
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    log_format: LogFormat,
 }
 
 fn main() -> Result<()> {
@@ -71,38 +109,52 @@ fn main() -> Result<()> {
         Command::Check(args) => cmd_check(args),
         Command::Scan(args) => cmd_scan(args),
         Command::Serve(args) => cmd_serve(args),
+        Command::Authz(args) => cmd_authz(args),
     }
 }
 
-fn load_program(path: &PathBuf) -> Result<Program> {
-    let source = if path.is_dir() {
+fn load_source(paths: &[PathBuf]) -> Result<String> {
+    let mut combined = String::new();
+    for path in paths {
+        append_source(path, &mut combined)?;
+    }
+    if combined.trim().is_empty() {
+        anyhow::bail!("no rules loaded");
+    }
+    Ok(combined)
+}
+
+fn append_source(path: &Path, combined: &mut String) -> Result<()> {
+    if path.is_dir() {
         let mut files: Vec<PathBuf> = std::fs::read_dir(path)
             .with_context(|| format!("reading rules directory {}", path.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().map(|e| e == "waf").unwrap_or(false))
             .collect();
         files.sort();
-        if files.is_empty() {
-            anyhow::bail!("no .waf files found in {}", path.display());
-        }
-        let mut combined = String::new();
         for file in files {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading rules file {}", file.display()))?;
             combined.push_str(&text);
             combined.push('\n');
         }
-        combined
-    } else {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("reading rules file {}", path.display()))?
-    };
-    let program = waf_dsl::compile_str(&source).context("compiling ruleset")?;
-    Ok(program)
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading rules file {}", path.display()))?;
+    combined.push_str(&text);
+    combined.push('\n');
+    Ok(())
+}
+
+fn compile(source: &str, threshold: Option<u8>, disabled: &[u32]) -> Result<Program> {
+    let threshold = threshold.unwrap_or(waf_core::waf_parsers::DEFAULT_THRESHOLD) as i64;
+    waf_dsl::compile_str_filtered(source, threshold, disabled).context("compiling ruleset")
 }
 
 fn cmd_check(args: CheckArgs) -> Result<()> {
-    let program = load_program(&args.rules)?;
+    let source = load_source(&args.rules)?;
+    let program = compile(&source, None, &args.disable)?;
     println!(
         "ok: {} rules, {} instructions, {} constants, {} regexes, {} pattern-sets, max stack {}",
         program.rules.len(),
@@ -119,7 +171,8 @@ fn cmd_check(args: CheckArgs) -> Result<()> {
 }
 
 fn cmd_scan(args: ScanArgs) -> Result<()> {
-    let program = load_program(&args.rules)?;
+    let source = load_source(&args.rules)?;
+    let program = compile(&source, args.threshold, &args.disable)?;
     let config = build_config(args.monitor, args.threshold, args.anomaly, None);
 
     let mut builder = RequestView::builder()
@@ -167,15 +220,24 @@ fn cmd_scan(args: ScanArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_serve(args: ServeArgs) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+fn init_tracing(format: LogFormat) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    match format {
+        LogFormat::Text => tracing_subscriber::fmt().with_env_filter(filter).init(),
+        LogFormat::Json => tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_env_filter(filter)
+            .init(),
+    }
+}
 
-    let program = load_program(&args.rules)?;
+fn cmd_serve(args: ServeArgs) -> Result<()> {
+    init_tracing(args.log_format);
+
+    let source = load_source(&args.rules)?;
+    let program = compile(&source, args.threshold, &args.disable)?;
     let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
     let addr = args
         .listen
@@ -190,6 +252,29 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         .context("building tokio runtime")?;
     runtime
         .block_on(waf_proxy::serve(addr, engine))
+        .context("serving")?;
+    Ok(())
+}
+
+fn cmd_authz(args: AuthzArgs) -> Result<()> {
+    init_tracing(args.log_format);
+
+    let source = load_source(&args.rules)?;
+    let program = compile(&source, args.threshold, &args.disable)?;
+    let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
+    let addr = args
+        .listen
+        .parse()
+        .with_context(|| format!("invalid listen address '{}'", args.listen))?;
+
+    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    runtime
+        .block_on(waf_proxy::serve_authz(addr, engine))
         .context("serving")?;
     Ok(())
 }

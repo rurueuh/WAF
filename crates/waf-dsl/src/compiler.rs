@@ -9,6 +9,14 @@ pub fn compile(ruleset: &RuleSet) -> Result<Program, DslError> {
 }
 
 pub fn compile_with(ruleset: &RuleSet, detector_threshold: i64) -> Result<Program, DslError> {
+    compile_filtered(ruleset, detector_threshold, &[])
+}
+
+pub fn compile_filtered(
+    ruleset: &RuleSet,
+    detector_threshold: i64,
+    disabled: &[u32],
+) -> Result<Program, DslError> {
     let mut c = Compiler {
         code: Vec::new(),
         consts: Vec::new(),
@@ -23,6 +31,18 @@ pub fn compile_with(ruleset: &RuleSet, detector_threshold: i64) -> Result<Progra
     let mut all_rules: Vec<Rule> = ruleset.rules.clone();
     for block in &ruleset.inspects {
         all_rules.extend(expand_inspect(block)?);
+    }
+    all_rules.retain(|r| !r.id.is_some_and(|id| disabled.contains(&id)));
+    let mut seen = std::collections::HashSet::with_capacity(all_rules.len());
+    for rule in &all_rules {
+        if let Some(id) = rule.id {
+            if !seen.insert(id) {
+                return Err(DslError::Compile {
+                    rule: rule.name.clone(),
+                    message: format!("duplicate rule id {id}"),
+                });
+            }
+        }
     }
 
     let mut phase_ranges = [(0u32, 0u32); PHASE_COUNT];

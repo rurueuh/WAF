@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use waf_core::{EngineConfig, Program, Verdict};
+use waf_core::{EngineConfig, Mode, Program, Verdict};
 
 #[derive(Clone)]
 pub struct WafEngine {
@@ -73,7 +73,19 @@ async fn handle(
     let path = req.uri().path().to_string();
 
     match pipeline::inspect(&engine.program, engine.config, peer, req).await {
-        Ok(Outcome::Allow(inspected)) => Ok(forward(&engine, *inspected).await),
+        Ok(Outcome::Allow(inspected)) => {
+            if engine.config.mode == Mode::Monitor && pipeline::would_block(&inspected.verdict) {
+                tracing::info!(
+                    %peer,
+                    %method,
+                    %path,
+                    rule = inspected.verdict.hits.first().map(|h| h.rule_id).unwrap_or(0),
+                    score = inspected.verdict.anomaly_score,
+                    "request would be blocked (monitor mode)"
+                );
+            }
+            Ok(forward(&engine, *inspected).await)
+        }
         Ok(Outcome::Block(verdict)) => {
             tracing::info!(
                 %peer,
@@ -150,7 +162,7 @@ async fn forward(engine: &WafEngine, inspected: Inspected) -> Response<Full<Byte
     }
 }
 
-fn block_response(verdict: &Verdict) -> Response<Full<Bytes>> {
+pub(crate) fn block_response(verdict: &Verdict) -> Response<Full<Bytes>> {
     let rule_id = verdict.hits.first().map(|h| h.rule_id).unwrap_or(0);
     let body = format!(
         "{{\"blocked\":true,\"rule_id\":{},\"anomaly_score\":{},\"hit_count\":{}}}\n",
@@ -167,7 +179,7 @@ fn block_response(verdict: &Verdict) -> Response<Full<Bytes>> {
         .expect("static block response")
 }
 
-fn status_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
+pub(crate) fn status_response(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "application/json")

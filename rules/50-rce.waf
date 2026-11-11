@@ -1,0 +1,13 @@
+# OS command injection.
+
+rule "shell-injection" {
+    id 932100
+    phase uri
+    severity critical
+    msg "OS command injection pattern in query"
+    tags ["rce", "owasp-a03"]
+    when lower(url_decode(query)) matches /[;|&]\s*(cat|ls|id|whoami|curl|wget|nc|bash|sh)\b/ {
+        block
+        score 10
+    }
+}

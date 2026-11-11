@@ -1,0 +1,13 @@
+# Path traversal and local file inclusion.
+
+rule "path-traversal" {
+    id 930100
+    phase uri
+    severity high
+    msg "Path traversal attempt in request path or query"
+    tags ["lfi", "owasp-a01"]
+    when traversal(url_decode2(normalize_path(path))) or traversal(url_decode2(query)) {
+        block
+        score 8
+    }
+}

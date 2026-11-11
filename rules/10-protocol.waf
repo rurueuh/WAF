@@ -1,0 +1,34 @@
+# Protocol hygiene: methods, declared sizes, request shape.
+
+rule "dangerous-method" {
+    id 911100
+    phase uri
+    severity medium
+    msg "Disallowed HTTP method"
+    tags ["protocol"]
+    when method == "TRACE" or method == "TRACK" or method == "CONNECT" {
+        block
+    }
+}
+
+rule "oversized-body" {
+    id 920100
+    phase headers
+    severity low
+    msg "Declared content-length is abnormally large"
+    tags ["protocol"]
+    when content_length > 20000000 {
+        block
+    }
+}
+
+rule "suspicious-uri-length" {
+    id 920200
+    phase uri
+    severity low
+    msg "Unusually long request URI"
+    tags ["protocol"]
+    when len(uri) > 4096 {
+        score 3
+    }
+}

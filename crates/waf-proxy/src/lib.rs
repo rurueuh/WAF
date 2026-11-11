@@ -1,7 +1,11 @@
+pub mod authz;
 pub mod error;
+pub mod metrics;
 pub mod pipeline;
 pub mod proxy;
 
+pub use authz::{serve_authz, AuthzEngine};
 pub use error::ProxyError;
-pub use pipeline::{inspect, Inspected, Outcome};
+pub use metrics::Metrics;
+pub use pipeline::{inspect, would_block, Inspected, Outcome};
 pub use proxy::{serve, WafEngine};

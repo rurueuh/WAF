@@ -1,0 +1,23 @@
+# Scanner fingerprints and reconnaissance probes.
+
+rule "scanner-user-agent" {
+    id 913100
+    phase headers
+    severity high
+    msg "Known security scanner in User-Agent"
+    tags ["reputation", "scanner"]
+    when any_of(lower(user_agent), ["sqlmap", "nikto", "nmap", "masscan", "acunetix", "nessus", "dirbuster", "wpscan", "havij", "netsparker"]) {
+        block
+    }
+}
+
+rule "admin-probe" {
+    id 913200
+    phase uri
+    severity low
+    msg "Access to sensitive administrative path"
+    tags ["reputation"]
+    when path startswith "/wp-admin" or path startswith "/.git" or path startswith "/.env" {
+        score 5
+    }
+}

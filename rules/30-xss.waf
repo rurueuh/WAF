@@ -1,0 +1,25 @@
+# Cross-site scripting in the query string and the form body.
+
+rule "xss-query" {
+    id 941100
+    phase uri
+    severity critical
+    msg "Cross-site scripting detected in query arguments"
+    tags ["xss", "owasp-a03"]
+    when xss(html_decode(url_decode(query))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-body" {
+    id 941101
+    phase body
+    severity critical
+    msg "Cross-site scripting detected in request body"
+    tags ["xss", "owasp-a03"]
+    when xss(html_decode(form_decode(body))) {
+        block
+        score 10
+    }
+}
