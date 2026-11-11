@@ -3,7 +3,7 @@ use crate::bytecode::{FieldId, TransformOp};
 use crate::http::RequestView;
 use crate::value::Value;
 use bumpalo::Bump;
-use waf_parsers::{decode, normalize};
+use waf_parsers::{decode, normalize, values};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -117,6 +117,8 @@ impl ExecutionContext {
             TransformOp::RemoveWhitespace => decode::remove_whitespace(input, b),
             TransformOp::StripComments => decode::strip_comments(input, b),
             TransformOp::NormalizeSlashes => normalize::normalize_slashes(input, b),
+            TransformOp::JsonValues => values::json_values(input, b),
+            TransformOp::MultipartValues => values::multipart_values(input, b),
         }
     }
 }

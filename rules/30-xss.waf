@@ -1,4 +1,4 @@
-# Cross-site scripting in the query string and the form body.
+# Cross-site scripting in every place a value can arrive.
 
 rule "xss-query" {
     id 941100
@@ -19,6 +19,66 @@ rule "xss-body" {
     msg "Cross-site scripting detected in request body"
     tags ["xss", "owasp-a03"]
     when xss(html_decode(form_decode(body))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-json-body" {
+    id 941102
+    phase body
+    severity critical
+    msg "Cross-site scripting detected in a JSON body value"
+    tags ["xss", "owasp-a03", "json"]
+    when xss(html_decode(json_values(body))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-multipart-field" {
+    id 941103
+    phase body
+    severity critical
+    msg "Cross-site scripting detected in a multipart form field"
+    tags ["xss", "owasp-a03", "multipart"]
+    when xss(html_decode(multipart_values(body))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-cookie" {
+    id 941200
+    phase headers
+    severity critical
+    msg "Cross-site scripting in a cookie value"
+    tags ["xss", "owasp-a03", "headers"]
+    when xss(html_decode(url_decode(header("cookie")))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-user-agent" {
+    id 941210
+    phase headers
+    severity critical
+    msg "Cross-site scripting in the User-Agent header"
+    tags ["xss", "owasp-a03", "headers"]
+    when xss(html_decode(url_decode(user_agent))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-referer" {
+    id 941220
+    phase headers
+    severity critical
+    msg "Cross-site scripting in the Referer header"
+    tags ["xss", "owasp-a03", "headers"]
+    when xss(html_decode(url_decode(header("referer")))) {
         block
         score 10
     }

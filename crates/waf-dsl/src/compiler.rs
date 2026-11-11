@@ -108,6 +108,9 @@ fn detector_slug(detector: Detector) -> &'static str {
         Detector::Sqli => "sqli",
         Detector::Xss => "xss",
         Detector::Traversal => "traversal",
+        Detector::Ssrf => "ssrf",
+        Detector::Ldap => "ldap",
+        Detector::Nosql => "nosql",
     }
 }
 

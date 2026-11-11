@@ -1,0 +1,157 @@
+# Server-side request forgery, LDAP and NoSQL injection, template injection,
+# XML external entities, header injection, JNDI lookups and webshell probes.
+
+rule "ssrf-query" {
+    id 934100
+    phase uri
+    severity critical
+    msg "SSRF: request to an internal, loopback or metadata target"
+    tags ["ssrf", "owasp-a10"]
+    when ssrf(param_values(query)) {
+        block
+        score 10
+    }
+}
+
+rule "ssrf-body" {
+    id 934101
+    phase body
+    severity critical
+    msg "SSRF: request to an internal, loopback or metadata target (body)"
+    tags ["ssrf", "owasp-a10"]
+    when ssrf(param_values(body)) or ssrf(json_values(body)) or ssrf(multipart_values(body)) {
+        block
+        score 10
+    }
+}
+
+rule "ldap-query" {
+    id 942700
+    phase uri
+    severity high
+    msg "LDAP filter injection in query arguments"
+    tags ["ldap", "owasp-a03"]
+    when ldap(param_values(query)) {
+        block
+        score 8
+    }
+}
+
+rule "ldap-body" {
+    id 942701
+    phase body
+    severity high
+    msg "LDAP filter injection in request body"
+    tags ["ldap", "owasp-a03"]
+    when ldap(param_values(body)) or ldap(json_values(body)) or ldap(multipart_values(body)) {
+        block
+        score 8
+    }
+}
+
+rule "nosql-query" {
+    id 942800
+    phase uri
+    severity critical
+    msg "NoSQL operator injection in query arguments"
+    tags ["nosql", "owasp-a03"]
+    when nosql(url_decode(query)) {
+        block
+        score 10
+    }
+}
+
+rule "nosql-body" {
+    id 942801
+    phase body
+    severity critical
+    msg "NoSQL operator injection in request body"
+    tags ["nosql", "owasp-a03", "json"]
+    when nosql(body) or nosql(form_decode(body)) {
+        block
+        score 10
+    }
+}
+
+rule "template-injection" {
+    id 941300
+    phase uri
+    severity high
+    msg "Server-side template injection expression in query arguments"
+    tags ["ssti", "owasp-a03"]
+    when url_decode(query) matches /\{\{[^}]*[*+\-\/(\[][^}]*\}\}|\$\{[^}]*[*+(][^}]*\}|<%[^%]*[*+(][^%]*%>|#\{[^}]*[*+(][^}]*\}/ {
+        block
+        score 8
+    }
+}
+
+rule "template-injection-body" {
+    id 941301
+    phase body
+    severity high
+    msg "Server-side template injection expression in request body"
+    tags ["ssti", "owasp-a03"]
+    when param_values(body) matches /\{\{[^}]*[*+\-\/(\[][^}]*\}\}|\$\{[^}]*[*+(][^}]*\}|<%[^%]*[*+(][^%]*%>|#\{[^}]*[*+(][^}]*\}/ or json_values(body) matches /\{\{[^}]*[*+\-\/(\[][^}]*\}\}|\$\{[^}]*[*+(][^}]*\}|<%[^%]*[*+(][^%]*%>|#\{[^}]*[*+(][^}]*\}/ {
+        block
+        score 8
+    }
+}
+
+rule "xxe" {
+    id 944200
+    phase body
+    severity critical
+    msg "XML external entity or DOCTYPE declaration in request body"
+    tags ["xxe", "owasp-a05"]
+    when lower(body) matches /<!entity|<!doctype[^>]*\[/ {
+        block
+        score 10
+    }
+}
+
+rule "crlf-injection" {
+    id 921100
+    phase uri
+    severity high
+    msg "CRLF header injection in the request URL"
+    tags ["protocol", "owasp-a03"]
+    when url_decode(query) matches /[\r\n]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ or url_decode(path) matches /[\r\n]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ {
+        block
+        score 8
+    }
+}
+
+rule "jndi-lookup" {
+    id 944100
+    severity critical
+    msg "JNDI lookup string (Log4Shell) in request"
+    tags ["rce", "jndi"]
+    when lower(url_decode(uri)) contains "${jndi:" or lower(user_agent) contains "${jndi:" or lower(header("referer")) contains "${jndi:" or lower(header("x-forwarded-for")) contains "${jndi:" or lower(header("cookie")) contains "${jndi:" or lower(body) contains "${jndi:" or lower(url_decode(uri)) matches /\$\{[^}]*\$\{/ or lower(user_agent) matches /\$\{[^}]*\$\{/ {
+        block
+        score 10
+    }
+}
+
+rule "webshell-probe" {
+    id 913300
+    phase uri
+    severity high
+    msg "Request for a well-known webshell file name"
+    tags ["reputation", "rce"]
+    when lower(path) matches /(^|\/)(shell|cmd|c99|r57|wso|b374k|webshell|backdoor|eval|x|z)\.(php[0-9]?|phtml|jsp|jspx|asp|aspx)$/ {
+        block
+        score 8
+    }
+}
+
+rule "script-command-probe" {
+    id 913301
+    phase uri
+    severity high
+    msg "Script file requested with a command parameter"
+    tags ["reputation", "rce"]
+    when lower(path) matches /\.(php[0-9]?|phtml|jsp|jspx|asp|aspx|cgi)$/ and (param("cmd") != "" or param("exec") != "" or param("command") != "" or param("c") != "") {
+        block
+        score 8
+    }
+}

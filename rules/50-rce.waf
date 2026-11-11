@@ -1,4 +1,5 @@
-# OS command injection.
+# OS command injection: a shell metacharacter followed by a well-known binary, or a
+# command substitution, in any place a value can arrive.
 
 rule "shell-injection" {
     id 932100
@@ -6,7 +7,43 @@ rule "shell-injection" {
     severity critical
     msg "OS command injection pattern in query"
     tags ["rce", "owasp-a03"]
-    when lower(url_decode(query)) matches /[;|&]\s*(cat|ls|id|whoami|curl|wget|nc|bash|sh)\b/ {
+    when lower(param_values(query)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "shell-injection-body" {
+    id 932101
+    phase body
+    severity critical
+    msg "OS command injection pattern in a form body value"
+    tags ["rce", "owasp-a03"]
+    when lower(param_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "shell-injection-json" {
+    id 932102
+    phase body
+    severity critical
+    msg "OS command injection pattern in a JSON body value"
+    tags ["rce", "owasp-a03", "json"]
+    when lower(json_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "shell-injection-multipart" {
+    id 932103
+    phase body
+    severity critical
+    msg "OS command injection pattern in a multipart form field"
+    tags ["rce", "owasp-a03", "multipart"]
+    when lower(multipart_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
         block
         score 10
     }

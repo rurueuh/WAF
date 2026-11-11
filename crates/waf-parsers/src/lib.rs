@@ -1,7 +1,11 @@
 pub mod decode;
+pub mod ldap;
 pub mod normalize;
+pub mod nosql;
 pub mod sqli;
+pub mod ssrf;
 pub mod traversal;
+pub mod values;
 pub mod xss;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,9 @@ pub enum Detector {
     Sqli,
     Xss,
     Traversal,
+    Ssrf,
+    Ldap,
+    Nosql,
 }
 
 impl Detector {
@@ -43,13 +50,20 @@ impl Detector {
             Detector::Sqli => sqli::detect_masked(input, mask),
             Detector::Xss => xss::detect(input),
             Detector::Traversal => traversal::detect(input),
+            Detector::Ssrf => ssrf::detect(input),
+            Detector::Ldap => ldap::detect(input),
+            Detector::Nosql => nosql::detect(input),
         }
     }
 
     pub fn signal_mask(self, name: &[u8]) -> Option<u16> {
         match self {
             Detector::Sqli => sqli::signal_mask(name),
-            Detector::Xss | Detector::Traversal => (name == b"all").then_some(ALL_SIGNALS),
+            Detector::Xss
+            | Detector::Traversal
+            | Detector::Ssrf
+            | Detector::Ldap
+            | Detector::Nosql => (name == b"all").then_some(ALL_SIGNALS),
         }
     }
 }

@@ -11,3 +11,39 @@ rule "path-traversal" {
         score 8
     }
 }
+
+rule "path-traversal-body" {
+    id 930101
+    phase body
+    severity high
+    msg "Path traversal attempt in a form body value"
+    tags ["lfi", "owasp-a01"]
+    when traversal(url_decode(param_values(body))) {
+        block
+        score 8
+    }
+}
+
+rule "path-traversal-json" {
+    id 930102
+    phase body
+    severity high
+    msg "Path traversal attempt in a JSON body value"
+    tags ["lfi", "owasp-a01", "json"]
+    when traversal(url_decode(json_values(body))) {
+        block
+        score 8
+    }
+}
+
+rule "path-traversal-multipart" {
+    id 930103
+    phase body
+    severity high
+    msg "Path traversal attempt in a multipart form field"
+    tags ["lfi", "owasp-a01", "multipart"]
+    when traversal(url_decode(multipart_values(body))) {
+        block
+        score 8
+    }
+}

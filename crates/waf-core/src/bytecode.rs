@@ -63,6 +63,8 @@ pub enum TransformOp {
     RemoveWhitespace,
     StripComments,
     NormalizeSlashes,
+    JsonValues,
+    MultipartValues,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -490,6 +490,9 @@ fn detector_name(id: &str) -> Option<Detector> {
         "sqli" => Detector::Sqli,
         "xss" => Detector::Xss,
         "traversal" => Detector::Traversal,
+        "ssrf" => Detector::Ssrf,
+        "ldap" => Detector::Ldap,
+        "nosql" => Detector::Nosql,
         _ => return None,
     })
 }
@@ -507,6 +510,8 @@ fn transform_name(id: &str) -> Option<TransformOp> {
         "remove_ws" => TransformOp::RemoveWhitespace,
         "strip_comments" => TransformOp::StripComments,
         "normalize_path" | "normalize_slashes" => TransformOp::NormalizeSlashes,
+        "json_values" => TransformOp::JsonValues,
+        "multipart_values" => TransformOp::MultipartValues,
         _ => return None,
     })
 }

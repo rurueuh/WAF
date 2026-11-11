@@ -1,4 +1,4 @@
-# SQL injection: one subrule per SQL subsystem, in the query string and the form body.
+# SQL injection: one subrule per SQL subsystem, in every place a value can arrive.
 
 inspect sqli on param_values(query) {
     phase uri
@@ -13,10 +13,66 @@ inspect sqli on param_values(query) {
 
 inspect sqli on param_values(body) {
     phase body
-    subrule union     { id 942200 severity critical msg "SQLi: UNION-based query (body)"    tags ["sqli", "owasp-a03"] block score 10 }
-    subrule tautology { id 942201 severity critical msg "SQLi: boolean tautology (body)"     tags ["sqli", "owasp-a03"] block score 10 }
-    subrule stacked   { id 942202 severity critical msg "SQLi: stacked query (body)"         tags ["sqli", "owasp-a03"] block score 10 }
-    subrule function  { id 942203 severity high     msg "SQLi: dangerous function (body)"    tags ["sqli", "owasp-a03"] block score 8  }
-    subrule outfile   { id 942204 severity critical msg "SQLi: INTO OUTFILE/DUMPFILE (body)" tags ["sqli", "owasp-a03"] block score 10 }
-    subrule timing    { id 942205 severity high     msg "SQLi: time-based blind (body)"      tags ["sqli", "owasp-a03"] block score 8  }
+    subrule union     { id 942200 severity critical msg "SQLi: UNION-based query (form body)"    tags ["sqli", "owasp-a03"] block score 10 }
+    subrule tautology { id 942201 severity critical msg "SQLi: boolean tautology (form body)"     tags ["sqli", "owasp-a03"] block score 10 }
+    subrule stacked   { id 942202 severity critical msg "SQLi: stacked query (form body)"         tags ["sqli", "owasp-a03"] block score 10 }
+    subrule function  { id 942203 severity high     msg "SQLi: dangerous function (form body)"    tags ["sqli", "owasp-a03"] block score 8  }
+    subrule outfile   { id 942204 severity critical msg "SQLi: INTO OUTFILE/DUMPFILE (form body)" tags ["sqli", "owasp-a03"] block score 10 }
+    subrule timing    { id 942205 severity high     msg "SQLi: time-based blind (form body)"      tags ["sqli", "owasp-a03"] block score 8  }
+}
+
+inspect sqli on json_values(body) {
+    phase body
+    subrule union     { id 942300 severity critical msg "SQLi: UNION-based query (JSON body)"    tags ["sqli", "owasp-a03", "json"] block score 10 }
+    subrule tautology { id 942301 severity critical msg "SQLi: boolean tautology (JSON body)"     tags ["sqli", "owasp-a03", "json"] block score 10 }
+    subrule stacked   { id 942302 severity critical msg "SQLi: stacked query (JSON body)"         tags ["sqli", "owasp-a03", "json"] block score 10 }
+    subrule function  { id 942303 severity high     msg "SQLi: dangerous function (JSON body)"    tags ["sqli", "owasp-a03", "json"] block score 8  }
+    subrule outfile   { id 942304 severity critical msg "SQLi: INTO OUTFILE/DUMPFILE (JSON body)" tags ["sqli", "owasp-a03", "json"] block score 10 }
+    subrule timing    { id 942305 severity high     msg "SQLi: time-based blind (JSON body)"      tags ["sqli", "owasp-a03", "json"] block score 8  }
+}
+
+inspect sqli on multipart_values(body) {
+    phase body
+    subrule union     { id 942400 severity critical msg "SQLi: UNION-based query (multipart field)"    tags ["sqli", "owasp-a03", "multipart"] block score 10 }
+    subrule tautology { id 942401 severity critical msg "SQLi: boolean tautology (multipart field)"     tags ["sqli", "owasp-a03", "multipart"] block score 10 }
+    subrule stacked   { id 942402 severity critical msg "SQLi: stacked query (multipart field)"         tags ["sqli", "owasp-a03", "multipart"] block score 10 }
+    subrule function  { id 942403 severity high     msg "SQLi: dangerous function (multipart field)"    tags ["sqli", "owasp-a03", "multipart"] block score 8  }
+    subrule outfile   { id 942404 severity critical msg "SQLi: INTO OUTFILE/DUMPFILE (multipart field)" tags ["sqli", "owasp-a03", "multipart"] block score 10 }
+    subrule timing    { id 942405 severity high     msg "SQLi: time-based blind (multipart field)"      tags ["sqli", "owasp-a03", "multipart"] block score 8  }
+}
+
+rule "sqli-cookie" {
+    id 942500
+    phase headers
+    severity critical
+    msg "SQL injection in a cookie value"
+    tags ["sqli", "owasp-a03", "headers"]
+    when sqli(url_decode(header("cookie"))) {
+        block
+        score 10
+    }
+}
+
+rule "sqli-user-agent" {
+    id 942510
+    phase headers
+    severity critical
+    msg "SQL injection in the User-Agent header"
+    tags ["sqli", "owasp-a03", "headers"]
+    when sqli(url_decode(user_agent)) {
+        block
+        score 10
+    }
+}
+
+rule "sqli-referer" {
+    id 942520
+    phase headers
+    severity critical
+    msg "SQL injection in the Referer header"
+    tags ["sqli", "owasp-a03", "headers"]
+    when sqli(param_values(header("referer"))) {
+        block
+        score 10
+    }
 }
