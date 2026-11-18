@@ -73,11 +73,6 @@ pub fn is_sensitive_target(path: &[u8]) -> bool {
         b"/proc/self/cmdline",
         b"/windows/win.ini",
         b"/boot.ini",
-        b"/wp-config.php",
-        b".ssh/id_rsa",
-        b".aws/credentials",
-        b"web.config",
-        b".env",
     ];
     let lower_last = path.len().min(256);
     let window = &path[path.len() - lower_last..];

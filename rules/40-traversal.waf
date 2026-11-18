@@ -1,4 +1,4 @@
-# Path traversal and local file inclusion.
+# Path traversal, local file inclusion and secret file probes.
 
 rule "path-traversal" {
     id 930100
@@ -7,6 +7,18 @@ rule "path-traversal" {
     msg "Path traversal attempt in request path or query"
     tags ["lfi", "owasp-a01"]
     when traversal(url_decode2(normalize_path(path))) or traversal(url_decode2(query)) {
+        block
+        score 8
+    }
+}
+
+rule "sensitive-file" {
+    id 930120
+    phase uri
+    severity high
+    msg "Request for a secret or configuration file (.env, wp-config.php, web.config, SSH or AWS keys)"
+    tags ["lfi", "recon", "owasp-a05"]
+    when sensitive_file(url_decode2(normalize_path(path))) or sensitive_file(url_decode2(query)) {
         block
         score 8
     }

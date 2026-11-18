@@ -493,6 +493,7 @@ fn detector_name(id: &str) -> Option<Detector> {
         "ssrf" => Detector::Ssrf,
         "ldap" => Detector::Ldap,
         "nosql" => Detector::Nosql,
+        "sensitive_file" => Detector::SensitiveFile,
         _ => return None,
     })
 }

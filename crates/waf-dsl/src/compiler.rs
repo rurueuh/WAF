@@ -111,6 +111,7 @@ fn detector_slug(detector: Detector) -> &'static str {
         Detector::Ssrf => "ssrf",
         Detector::Ldap => "ldap",
         Detector::Nosql => "nosql",
+        Detector::SensitiveFile => "sensitive_file",
     }
 }
 

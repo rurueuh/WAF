@@ -2,6 +2,7 @@ pub mod decode;
 pub mod ldap;
 pub mod normalize;
 pub mod nosql;
+pub mod sensitive_file;
 pub mod sqli;
 pub mod ssrf;
 pub mod traversal;
@@ -36,6 +37,7 @@ pub enum Detector {
     Ssrf,
     Ldap,
     Nosql,
+    SensitiveFile,
 }
 
 impl Detector {
@@ -53,6 +55,7 @@ impl Detector {
             Detector::Ssrf => ssrf::detect(input),
             Detector::Ldap => ldap::detect(input),
             Detector::Nosql => nosql::detect(input),
+            Detector::SensitiveFile => sensitive_file::detect(input),
         }
     }
 
@@ -63,7 +66,8 @@ impl Detector {
             | Detector::Traversal
             | Detector::Ssrf
             | Detector::Ldap
-            | Detector::Nosql => (name == b"all").then_some(ALL_SIGNALS),
+            | Detector::Nosql
+            | Detector::SensitiveFile => (name == b"all").then_some(ALL_SIGNALS),
         }
     }
 }
