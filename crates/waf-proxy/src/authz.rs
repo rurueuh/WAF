@@ -308,10 +308,34 @@ async fn check(engine: &AuthzEngine, req: Request<Incoming>) -> Response<Full<By
             &engine.block_page,
         );
     }
+    pass_response(&verdict, &request_id, flagged)
+}
+
+fn pass_response(verdict: &Verdict, request_id: &str, flagged: bool) -> Response<Full<Bytes>> {
+    let rules = if verdict.hits.is_empty() {
+        "none".to_owned()
+    } else {
+        verdict
+            .hits
+            .iter()
+            .map(|h| h.rule_id.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header("x-waf-status", "pass")
         .header("x-waf-score", verdict.anomaly_score.to_string())
+        .header("x-waf-flagged", if flagged { "true" } else { "false" })
+        .header("x-waf-rules", rules)
+        .header(
+            "x-waf-request-id",
+            if request_id.is_empty() {
+                "none"
+            } else {
+                request_id
+            },
+        )
         .body(Full::new(Bytes::new()))
         .expect("static pass response")
 }
@@ -705,6 +729,36 @@ mod tests {
         evaluate_body(&prog, cfg, &p, &fwd, Bytes::new(), &mut verdict);
         assert_eq!(verdict.decision, Decision::Allow);
         assert!(would_block(&verdict));
+    }
+
+    #[test]
+    fn pass_response_always_carries_the_verdict_headers() {
+        let cfg = EngineConfig {
+            mode: Mode::Monitor,
+            ..EngineConfig::default()
+        };
+        let prog = program();
+        let attack = parts(&[
+            ("x-forwarded-method", "GET"),
+            ("x-forwarded-uri", "/p?id=1%27%20OR%201%3D1"),
+        ]);
+        let fwd = Forwarded::from_parts(&attack);
+        let verdict = evaluate_head(&prog, cfg, &attack, &fwd);
+        let r = pass_response(&verdict, "ABC-123", would_block(&verdict));
+        assert_eq!(r.headers().get("x-waf-status").unwrap(), "pass");
+        assert_eq!(r.headers().get("x-waf-flagged").unwrap(), "true");
+        assert_eq!(r.headers().get("x-waf-rules").unwrap(), "942100");
+        assert_eq!(r.headers().get("x-waf-request-id").unwrap(), "ABC-123");
+        assert_eq!(r.headers().get("x-waf-score").unwrap(), "10");
+
+        let benign = parts(&[("x-forwarded-method", "GET"), ("x-forwarded-uri", "/home")]);
+        let fwd = Forwarded::from_parts(&benign);
+        let verdict = evaluate_head(&prog, cfg, &benign, &fwd);
+        let r = pass_response(&verdict, "", would_block(&verdict));
+        assert_eq!(r.headers().get("x-waf-flagged").unwrap(), "false");
+        assert_eq!(r.headers().get("x-waf-rules").unwrap(), "none");
+        assert_eq!(r.headers().get("x-waf-request-id").unwrap(), "none");
+        assert_eq!(r.headers().get("x-waf-score").unwrap(), "0");
     }
 
     #[test]
