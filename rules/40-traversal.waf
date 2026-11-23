@@ -16,7 +16,7 @@ rule "sensitive-file" {
     id 930120
     phase uri
     severity high
-    msg "Request for a secret or configuration file (.env, wp-config.php, web.config, SSH or AWS keys)"
+    msg "Request for a secret, configuration, backup or debug file (env files, VCS metadata, credentials, cloud keys, dumps, phpinfo, actuator)"
     tags ["lfi", "recon", "owasp-a05"]
     when sensitive_file(url_decode2(normalize_path(path))) or sensitive_file(url_decode2(query)) {
         block

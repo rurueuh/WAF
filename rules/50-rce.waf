@@ -48,3 +48,15 @@ rule "shell-injection-multipart" {
         score 10
     }
 }
+
+rule "node-rce-gadget" {
+    id 932200
+    phase body
+    severity critical
+    msg "Node.js command execution gadget in request body"
+    tags ["rce", "owasp-a03"]
+    when lower(body) matches /process\s*\.\s*mainmodule|require\s*\(\s*["'`]child_process["'`]\s*\)|child_process["'`]\s*\)\s*\.\s*(exec|execsync|spawn|spawnsync|execfile)\b/ {
+        block
+        score 10
+    }
+}

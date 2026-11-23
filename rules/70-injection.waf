@@ -155,3 +155,39 @@ rule "script-command-probe" {
         score 8
     }
 }
+
+rule "prototype-pollution-query" {
+    id 934200
+    phase uri
+    severity critical
+    msg "JavaScript prototype pollution key in query"
+    tags ["prototype-pollution", "owasp-a03"]
+    when lower(url_decode2(query)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ {
+        block
+        score 10
+    }
+}
+
+rule "prototype-pollution-body" {
+    id 934201
+    phase body
+    severity critical
+    msg "JavaScript prototype pollution key in request body (React Server Components / Next.js Server Action exploit chain)"
+    tags ["prototype-pollution", "rce", "owasp-a03"]
+    when lower(body) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype|"\$\d+:constructor:constructor"/ or lower(url_decode(body)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ {
+        block
+        score 10
+    }
+}
+
+rule "rsc-flight-exploit" {
+    id 934210
+    phase body
+    severity critical
+    msg "Forged React Server Components flight payload (React2Shell, CVE-2025-55182)"
+    tags ["rce", "nextjs", "owasp-a08"]
+    when lower(body) contains "resolved_model" and (lower(body) contains "_response" or lower(body) contains "$@0" or header("next-action") != "") {
+        block
+        score 10
+    }
+}
