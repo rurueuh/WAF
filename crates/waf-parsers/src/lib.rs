@@ -281,7 +281,7 @@ mod tests {
     fn param_values_isolates_query_parameters() {
         let bump = Bump::new();
         let out = decode::param_values(b"id=id&sort=name", &bump);
-        assert_eq!(out, b"id\nname");
+        assert_eq!(out, b"id\x1ename");
         assert!(!sqli::detect(out).is_match(DEFAULT_THRESHOLD));
 
         let out = decode::param_values(b"id=1+or+1%3D1", &bump);

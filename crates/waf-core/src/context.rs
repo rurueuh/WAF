@@ -121,4 +121,17 @@ impl ExecutionContext {
             TransformOp::MultipartValues => values::multipart_values(input, b),
         }
     }
+
+    pub fn transform_each<'c>(&'c self, op: TransformOp, list: &'c [u8]) -> &'c [u8] {
+        let b = self.scratch.bump();
+        let mut out = bumpalo::collections::Vec::with_capacity_in(list.len(), b);
+        for item in list.split(|&c| c == values::VALUE_SEP) {
+            let item_out = self.transform(op, item);
+            if item_out.is_empty() {
+                continue;
+            }
+            values::push_value(&mut out, item_out);
+        }
+        out.into_bump_slice()
+    }
 }

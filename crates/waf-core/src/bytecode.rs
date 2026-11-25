@@ -67,6 +67,16 @@ pub enum TransformOp {
     MultipartValues,
 }
 
+impl TransformOp {
+    #[inline]
+    pub fn yields_list(self) -> bool {
+        matches!(
+            self,
+            TransformOp::ParamValues | TransformOp::JsonValues | TransformOp::MultipartValues
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Info,

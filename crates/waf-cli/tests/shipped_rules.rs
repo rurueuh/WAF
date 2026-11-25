@@ -223,3 +223,62 @@ fn application_assets_pass() {
         assert!(!blocked(&verdict), "{uri}: {verdict:?}");
     }
 }
+
+#[test]
+fn values_are_scored_one_at_a_time() {
+    let prog = program();
+    for (ct, body) in [
+        ("application/json", r#"{"title":"chiffre d'or"}"#),
+        ("application/json", r#"{"t":"chiffre d'or","n":"5"}"#),
+        (
+            "application/x-www-form-urlencoded",
+            "title=chiffre d'or&n=5",
+        ),
+        (
+            "application/x-www-form-urlencoded",
+            "title=l'or&n=1:0&h=12:30",
+        ),
+        (
+            "application/json",
+            r#"{"answers":{"x":"1:0","y":"12:30"},"n":5}"#,
+        ),
+        ("application/json", r#"{"start":"10:15:00","ratio":"3:2"}"#),
+    ] {
+        let verdict = post(&prog, ct, &[], body);
+        assert!(
+            !blocked(&verdict),
+            "false positive on {body}: {:?}",
+            verdict.hits
+        );
+    }
+    assert!(!blocked(&get(&prog, "/x?title=chiffre%20d'or&n=1")));
+}
+
+#[test]
+fn split_values_cannot_hide_an_attack() {
+    let prog = program();
+    for (ct, body) in [
+        (
+            "application/x-www-form-urlencoded",
+            "q=1'%0AOR%0A'1'='1&n=5",
+        ),
+        (
+            "application/x-www-form-urlencoded",
+            "q=1'%1EOR%1E'1'='1&n=5",
+        ),
+        (
+            "application/json",
+            r#"{"q":"1'\u001eOR\u001e'1'='1","n":"5"}"#,
+        ),
+        ("application/json", r#"{"q":"' OR '1'='1"}"#),
+        (
+            "application/x-www-form-urlencoded",
+            "{a=1&b=1' UNION SELECT password FROM users--}",
+        ),
+        ("application/json", r#"{"u":"127.0.0.1:6379"}"#),
+        ("application/x-www-form-urlencoded", "u=http://127.1/&n=1"),
+    ] {
+        let verdict = post(&prog, ct, &[], body);
+        assert!(blocked(&verdict), "missed {body}");
+    }
+}

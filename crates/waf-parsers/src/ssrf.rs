@@ -67,6 +67,11 @@ pub fn detect(input: &[u8]) -> Detection {
             None => host_port,
         }
     };
+    let schemeless = scheme.is_empty() && !s.starts_with(b"//");
+    if schemeless && host.iter().filter(|&&b| b == b'.').count() != 3 && parse_ipv4(host).is_some()
+    {
+        return finish(confidence, signature);
+    }
     let (weight, sig) = classify_host(host);
     if weight > 0 {
         confidence += weight;
@@ -271,6 +276,10 @@ mod tests {
             b"http://10.0.0.5/internal",
             b"//127.0.0.1/",
             b"127.0.0.1:6379",
+            b"10.0.0.5:22",
+            b"localhost:8080",
+            b"//2130706433/",
+            b"http://127.1:80/",
         ] {
             assert!(hit(p), "missed {}", String::from_utf8_lossy(p));
         }
@@ -301,6 +310,13 @@ mod tests {
             b"2",
             b"0",
             b"4294967295",
+            b"1:0",
+            b"2:1",
+            b"12:30",
+            b"0:00",
+            b"10:15:00",
+            b"1.5:3",
+            b"ratio 3:2",
         ] {
             assert!(!hit(p), "false positive {}", String::from_utf8_lossy(p));
         }

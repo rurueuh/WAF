@@ -159,12 +159,29 @@ impl Program {
                     stack.push(ctx.cookie(name));
                 }
                 Inst::Transform(op) => {
-                    let input = stack.pop().as_bytes();
-                    stack.push(Value::Bytes(ctx.transform(op, input)));
+                    let input = stack.pop();
+                    let out = if op.yields_list() {
+                        Value::List(ctx.transform(op, input.as_bytes()))
+                    } else if input.is_list() {
+                        Value::List(ctx.transform_each(op, input.as_bytes()))
+                    } else {
+                        Value::Bytes(ctx.transform(op, input.as_bytes()))
+                    };
+                    stack.push(out);
                 }
                 Inst::Detect(det, mask) => {
-                    let input = stack.pop().as_bytes();
-                    stack.push(Value::Int(det.run_masked(input, mask).confidence as i64));
+                    let input = stack.pop();
+                    let confidence = if input.is_list() {
+                        input
+                            .as_bytes()
+                            .split(|&c| c == waf_parsers::values::VALUE_SEP)
+                            .map(|item| det.run_masked(item, mask).confidence)
+                            .max()
+                            .unwrap_or(0)
+                    } else {
+                        det.run_masked(input.as_bytes(), mask).confidence
+                    };
+                    stack.push(Value::Int(confidence as i64));
                 }
                 Inst::Len => {
                     let a = stack.pop().as_bytes();

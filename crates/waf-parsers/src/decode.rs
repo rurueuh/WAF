@@ -91,6 +91,15 @@ pub fn form_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
 
 pub fn param_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     let mut out = BVec::with_capacity_in(input.len(), bump);
+    if crate::values::is_json(input) {
+        let list = crate::values::json_values(input, bump);
+        for value in list.split(|&b| b == crate::values::VALUE_SEP) {
+            if !value.is_empty() {
+                crate::values::push_value(&mut out, form_decode(value, bump));
+            }
+        }
+        return out.into_bump_slice();
+    }
     for seg in input.split(|&b| b == b'&') {
         let value = match memchr(b'=', seg) {
             Some(p) => &seg[p + 1..],
@@ -99,10 +108,7 @@ pub fn param_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
         if value.is_empty() {
             continue;
         }
-        if !out.is_empty() {
-            out.push(b'\n');
-        }
-        out.extend_from_slice(form_decode(value, bump));
+        crate::values::push_value(&mut out, form_decode(value, bump));
     }
     out.into_bump_slice()
 }

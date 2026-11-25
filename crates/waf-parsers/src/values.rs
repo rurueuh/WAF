@@ -34,6 +34,15 @@ fn push_utf8(out: &mut BVec<'_, u8>, cp: u32) {
     }
 }
 
+pub const VALUE_SEP: u8 = 0x1E;
+
+pub fn push_value(out: &mut BVec<'_, u8>, value: &[u8]) {
+    if !out.is_empty() {
+        out.push(VALUE_SEP);
+    }
+    out.extend(value.iter().map(|&b| if b == VALUE_SEP { b' ' } else { b }));
+}
+
 #[inline]
 fn skip_ws(s: &[u8], mut i: usize) -> usize {
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -101,6 +110,86 @@ fn decode_json_string<'b>(s: &[u8], start: usize, out: &mut BVec<'b, u8>) -> usi
     n
 }
 
+pub fn is_json(input: &[u8]) -> bool {
+    let start = skip_ws(input, 0);
+    if !matches!(input.get(start), Some(b'{') | Some(b'[')) {
+        return false;
+    }
+    match json_value(input, start, 0) {
+        Some(end) => skip_ws(input, end) == input.len(),
+        None => false,
+    }
+}
+
+fn json_value(s: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let i = skip_ws(s, i);
+    match *s.get(i)? {
+        b'{' => {
+            let mut j = skip_ws(s, i + 1);
+            if s.get(j) == Some(&b'}') {
+                return Some(j + 1);
+            }
+            loop {
+                if s.get(j) != Some(&b'"') {
+                    return None;
+                }
+                j = skip_ws(s, json_string(s, j)?);
+                if s.get(j) != Some(&b':') {
+                    return None;
+                }
+                j = skip_ws(s, json_value(s, j + 1, depth + 1)?);
+                match s.get(j) {
+                    Some(b',') => j = skip_ws(s, j + 1),
+                    Some(b'}') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            let mut j = skip_ws(s, i + 1);
+            if s.get(j) == Some(&b']') {
+                return Some(j + 1);
+            }
+            loop {
+                j = skip_ws(s, json_value(s, j, depth + 1)?);
+                match s.get(j) {
+                    Some(b',') => j += 1,
+                    Some(b']') => return Some(j + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => json_string(s, i),
+        b't' if s[i..].starts_with(b"true") => Some(i + 4),
+        b'f' if s[i..].starts_with(b"false") => Some(i + 5),
+        b'n' if s[i..].starts_with(b"null") => Some(i + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut j = i + 1;
+            while j < s.len() && matches!(s[j], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                j += 1;
+            }
+            Some(j)
+        }
+        _ => None,
+    }
+}
+
+fn json_string(s: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    while j < s.len() {
+        match s[j] {
+            b'"' => return Some(j + 1),
+            b'\\' => j += 2,
+            c if c < 0x20 => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 pub fn json_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     let first = skip_ws(input, 0);
     if !matches!(input.get(first), Some(b'{') | Some(b'[')) {
@@ -117,9 +206,15 @@ pub fn json_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
         }
         let mark = out.len();
         if !out.is_empty() {
-            out.push(b'\n');
+            out.push(VALUE_SEP);
         }
+        let start = out.len();
         let end = decode_json_string(s, i + 1, &mut out);
+        for b in &mut out[start..] {
+            if *b == VALUE_SEP {
+                *b = b' ';
+            }
+        }
         let after = skip_ws(s, end);
         if s.get(after) == Some(&b':') || out.len() == mark + usize::from(mark > 0) {
             out.truncate(mark);
@@ -179,10 +274,7 @@ pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             _ => body,
         });
         if !contains_ci(headers, b"filename=") && !body.is_empty() {
-            if !out.is_empty() {
-                out.push(b'\n');
-            }
-            out.extend_from_slice(body);
+            push_value(&mut out, body);
         }
         match next {
             Some(after) => {
@@ -211,7 +303,20 @@ mod tests {
             br#"{"user":"admin' OR 1=1--","n":5,"nested":{"k":"v\"q"},"arr":["x",true,"yA"]}"#,
             &b,
         );
-        assert_eq!(v, b"admin' OR 1=1--\nv\"q\nx\nyA");
+        assert_eq!(v, b"admin' OR 1=1--\x1ev\"q\x1ex\x1eyA");
+    }
+
+    #[test]
+    fn is_json_accepts_documents_only() {
+        assert!(is_json(
+            br#"{"title":"chiffre d'or","n":-1.5e3,"a":[true,false,null,{}],"e":"\"x\""}"#
+        ));
+        assert!(is_json(b" [1, \"a\"] "));
+        assert!(!is_json(b"{a=1&b=' or 1=1}"));
+        assert!(!is_json(br#"{"a":1}&b=' or 1=1"#));
+        assert!(!is_json(br#"{"a":"x"#));
+        assert!(!is_json(b"user=admin"));
+        assert!(!is_json(b""));
     }
 
     #[test]
@@ -225,14 +330,14 @@ mod tests {
     fn json_decodes_surrogate_pairs_and_escapes() {
         let b = Bump::new();
         let v = json_values(b"[\"\\ud83d\\ude00\", \"a\\nb\", \"\\/\"]", &b);
-        assert_eq!(v, "😀\na\nb\n/".as_bytes());
+        assert_eq!(v, "😀\x1ea\nb\x1e/".as_bytes());
     }
 
     #[test]
     fn multipart_extracts_text_fields_and_skips_files() {
         let b = Bump::new();
         let body = b"--x\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' OR 1=1--\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nBINARY<script>\r\n--x\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nhello\r\n--x--\r\n";
-        assert_eq!(multipart_values(body, &b), b"1' OR 1=1--\nhello");
+        assert_eq!(multipart_values(body, &b), b"1' OR 1=1--\x1ehello");
     }
 
     #[test]
