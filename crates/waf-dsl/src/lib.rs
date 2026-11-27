@@ -5,11 +5,16 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{Expr, Rule, RuleSet};
-pub use compiler::{compile, compile_filtered, compile_with};
+pub use compiler::{compile, compile_filtered, compile_with, MAX_REGEXES, MAX_REGEX_SOURCE_BYTES};
 pub use error::DslError;
+pub use parser::{MAX_NESTING, MAX_OPERANDS};
 
 pub fn parse(src: &str) -> Result<RuleSet, DslError> {
-    match parser::ruleset(src) {
+    parser::reset_limits();
+    let parsed = parser::ruleset(src);
+    let limit = parser::limit_hit();
+    parser::reset_limits();
+    match parsed {
         Ok((rest, ruleset)) => {
             let (rest, _) = lexer::ws(rest).unwrap_or((rest, ()));
             if !rest.is_empty() {
@@ -28,7 +33,7 @@ pub fn parse(src: &str) -> Result<RuleSet, DslError> {
             Err(DslError::Parse {
                 line,
                 column,
-                message: "unexpected token".to_string(),
+                message: limit.unwrap_or("unexpected token").to_string(),
                 snippet,
             })
         }

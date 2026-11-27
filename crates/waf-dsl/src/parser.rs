@@ -4,7 +4,54 @@ use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::combinator::value;
 use nom::IResult;
+use std::cell::Cell;
 use waf_core::{Detector, FieldId, Phase, Severity, TransformOp};
+
+pub const MAX_NESTING: usize = 16;
+pub const MAX_OPERANDS: usize = 32;
+
+thread_local! {
+    static NESTING: Cell<usize> = const { Cell::new(0) };
+    static LIMIT: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(crate) fn reset_limits() {
+    NESTING.with(|n| n.set(0));
+    LIMIT.with(|l| l.set(None));
+}
+
+pub(crate) fn limit_hit() -> Option<&'static str> {
+    LIMIT.with(|l| l.get())
+}
+
+fn over_limit<'a>(input: &'a str, why: &'static str) -> nom::Err<nom::error::Error<&'a str>> {
+    LIMIT.with(|l| l.set(Some(why)));
+    nom::Err::Failure(nom::error::Error::new(
+        input,
+        nom::error::ErrorKind::TooLarge,
+    ))
+}
+
+struct Nest;
+
+impl Drop for Nest {
+    fn drop(&mut self) {
+        NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+fn nest(input: &str) -> Result<Nest, nom::Err<nom::error::Error<&str>>> {
+    let depth = NESTING.with(|n| {
+        let d = n.get() + 1;
+        n.set(d);
+        d
+    });
+    let guard = Nest;
+    if depth > MAX_NESTING {
+        return Err(over_limit(input, "expression nested too deeply"));
+    }
+    Ok(guard)
+}
 
 pub fn ruleset(input: &str) -> IResult<&str, RuleSet> {
     let mut rules = Vec::new();
@@ -288,12 +335,18 @@ fn actions(input: &str) -> IResult<&str, RuleAction> {
 }
 
 pub fn expr(input: &str) -> IResult<&str, Expr> {
+    let _nest = nest(input)?;
     or_expr(input)
 }
 
 fn or_expr(input: &str) -> IResult<&str, Expr> {
     let (mut i, mut lhs) = and_expr(input)?;
+    let mut operands = 1;
     while let Ok((rest, _)) = kw("or")(i) {
+        operands += 1;
+        if operands > MAX_OPERANDS {
+            return Err(over_limit(i, "too many operands in one expression"));
+        }
         let (rest, rhs) = and_expr(rest)?;
         lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
         i = rest;
@@ -303,7 +356,12 @@ fn or_expr(input: &str) -> IResult<&str, Expr> {
 
 fn and_expr(input: &str) -> IResult<&str, Expr> {
     let (mut i, mut lhs) = unary(input)?;
+    let mut operands = 1;
     while let Ok((rest, _)) = kw("and")(i) {
+        operands += 1;
+        if operands > MAX_OPERANDS {
+            return Err(over_limit(i, "too many operands in one expression"));
+        }
         let (rest, rhs) = unary(rest)?;
         lhs = Expr::And(Box::new(lhs), Box::new(rhs));
         i = rest;
@@ -313,6 +371,7 @@ fn and_expr(input: &str) -> IResult<&str, Expr> {
 
 fn unary(input: &str) -> IResult<&str, Expr> {
     if let Ok((rest, _)) = kw("not")(input) {
+        let _nest = nest(input)?;
         let (rest, e) = unary(rest)?;
         return Ok((rest, Expr::Not(Box::new(e))));
     }

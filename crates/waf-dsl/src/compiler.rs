@@ -26,6 +26,8 @@ pub fn compile_filtered(
         cur_depth: 0,
         max_depth: 0,
         detector_threshold,
+        regex_bytes: 0,
+        cur_rule: String::new(),
     };
 
     let mut all_rules: Vec<Rule> = ruleset.rules.clone();
@@ -124,7 +126,12 @@ struct Compiler {
     cur_depth: i32,
     max_depth: i32,
     detector_threshold: i64,
+    regex_bytes: usize,
+    cur_rule: String,
 }
+
+pub const MAX_REGEXES: usize = 64;
+pub const MAX_REGEX_SOURCE_BYTES: usize = 64 * 1024;
 
 impl Compiler {
     fn emit(&mut self, inst: Inst) -> usize {
@@ -164,6 +171,21 @@ impl Compiler {
     }
 
     fn intern_regex(&mut self, pattern: &str) -> Result<u32, DslError> {
+        if self.regexes.len() >= MAX_REGEXES {
+            return Err(DslError::Compile {
+                rule: self.cur_rule.clone(),
+                message: format!("more than {MAX_REGEXES} regular expressions"),
+            });
+        }
+        self.regex_bytes += pattern.len();
+        if self.regex_bytes > MAX_REGEX_SOURCE_BYTES {
+            return Err(DslError::Compile {
+                rule: self.cur_rule.clone(),
+                message: format!(
+                    "regular expressions exceed {MAX_REGEX_SOURCE_BYTES} bytes in total"
+                ),
+            });
+        }
         let re = regex::bytes::RegexBuilder::new(pattern)
             .size_limit(1 << 20)
             .dfa_size_limit(1 << 20)
@@ -186,6 +208,7 @@ impl Compiler {
 
     fn compile_rule(&mut self, rule: &Rule, rule_idx: u32) -> Result<(), DslError> {
         self.cur_depth = 0;
+        self.cur_rule.clone_from(&rule.name);
         self.compile_bool(&rule.condition)?;
         let jf = self.emit(Inst::JumpIfFalse(0));
         let action = match rule.action.disruptive {
