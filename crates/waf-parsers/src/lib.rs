@@ -298,6 +298,38 @@ mod tests {
     }
 
     #[test]
+    fn absolute_sensitive_paths_are_canonicalized() {
+        for p in [
+            &b"/etc/passwd"[..],
+            b"/etc//passwd",
+            b"/etc/./passwd",
+            b"/proc/./self/environ",
+            b"//proc//self//cmdline",
+            b"C:\\Windows\\.\\win.ini",
+            b"/ETC/PASSWD",
+            b"/etc/passwd.bak",
+        ] {
+            assert!(
+                traversal::detect(p).is_match(DEFAULT_THRESHOLD),
+                "missed {}",
+                String::from_utf8_lossy(p)
+            );
+        }
+        for p in [
+            &b"etc/passwd is the user database"[..],
+            b"/docs/etc/notes",
+            b"/var/www/passwords.html",
+            b"/proc/selfie",
+        ] {
+            assert!(
+                !traversal::detect(p).is_match(DEFAULT_THRESHOLD),
+                "false positive {}",
+                String::from_utf8_lossy(p)
+            );
+        }
+    }
+
+    #[test]
     fn size_caps_no_longer_hide_attacks() {
         let pad = "a".repeat(10_000);
         assert!(

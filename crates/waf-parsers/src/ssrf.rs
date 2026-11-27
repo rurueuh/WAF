@@ -160,14 +160,48 @@ fn classify_ipv4(ip: u32) -> (u32, &'static str) {
 }
 
 fn classify_ipv6(host: &[u8]) -> (u32, &'static str) {
-    let h = host;
-    if h.eq_ignore_ascii_case(b"::1") || h.eq_ignore_ascii_case(b"0:0:0:0:0:0:0:1") || h == b"::" {
+    let bare = match memchr(b'%', host) {
+        Some(p) => &host[..p],
+        None => host,
+    };
+    let parsed = core::str::from_utf8(bare)
+        .ok()
+        .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok());
+    let Some(addr) = parsed else {
+        return classify_ipv6_text(host);
+    };
+    let seg = addr.segments();
+    let v4 = |s: [u16; 8]| ((s[6] as u32) << 16) | s[7] as u32;
+    if addr.is_loopback() || addr.is_unspecified() {
         return (70, "ssrf/loopback");
     }
+    let mapped = seg[..5] == [0; 5] && seg[5] == 0xffff;
+    let compatible = seg[..6] == [0; 6];
+    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if mapped || compatible || nat64 {
+        let (score, sig) = classify_ipv4(v4(seg));
+        return if score >= 50 {
+            (score, sig)
+        } else {
+            (50, "ssrf/mapped-ipv4")
+        };
+    }
+    match seg[0] & 0xffc0 {
+        0xfe80 => return (60, "ssrf/link-local"),
+        0xfec0 => return (60, "ssrf/private"),
+        _ => {}
+    }
+    if seg[0] & 0xfe00 == 0xfc00 {
+        return (60, "ssrf/private");
+    }
+    (0, "")
+}
+
+fn classify_ipv6_text(h: &[u8]) -> (u32, &'static str) {
     if h.len() >= 7 && h[..7].eq_ignore_ascii_case(b"::ffff:") {
         return match parse_ipv4(&h[7..]) {
             Some(ip) => classify_ipv4(ip),
-            None => (40, "ssrf/mapped-ipv4"),
+            None => (50, "ssrf/mapped-ipv4"),
         };
     }
     if h.len() >= 5 && h[..5].eq_ignore_ascii_case(b"fe80:") {
@@ -281,6 +315,15 @@ mod tests {
             b"localhost:8080",
             b"//2130706433/",
             b"http://127.1:80/",
+            b"http://[::ffff:7f00:1]:8080/admin",
+            b"http://[::ffff:a00:5]/",
+            b"http://[0:0:0:0:0:ffff:127.0.0.1]/",
+            b"http://[0000::1]/",
+            b"http://[::0:1]/",
+            b"http://[::127.0.0.1]/",
+            b"http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            b"http://[fe80::1%25eth0]/",
+            b"http://[fd00::5]/",
         ] {
             assert!(hit(p), "missed {}", String::from_utf8_lossy(p));
         }
@@ -303,6 +346,8 @@ mod tests {
             &b"https://example.com/page?x=1"[..],
             b"https://cdn.jsdelivr.net/npm/react@18/umd/react.js",
             b"http://93.184.216.34/",
+            b"http://[2606:4700:4700::1111]/",
+            b"https://[2a00:1450:4007:80e::200e]/search",
             b"https://api.github.com/repos/a/b",
             b"hello world",
             b"https://example.com/?next=/dashboard",

@@ -139,6 +139,18 @@ impl RequestView {
         }
     }
 
+    pub fn param_values<'s, 'n>(
+        &'s self,
+        name: &'n [u8],
+    ) -> impl Iterator<Item = &'s [u8]> + use<'s, 'n> {
+        let form = self
+            .content_type()
+            .map(|ct| starts_with_ignore_case(ct, b"application/x-www-form-urlencoded"))
+            .unwrap_or(false);
+        let body: &'s [u8] = if form { &self.body } else { &[] };
+        param_values_in(&self.query, name).chain(param_values_in(body, name))
+    }
+
     pub fn cookie(&self, name: &[u8]) -> Option<&[u8]> {
         for raw in self.header_values(b"cookie") {
             if let Some(v) = cookie_in(raw, name) {
@@ -162,6 +174,54 @@ fn cookie_in<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn form_key_eq(raw: &[u8], name: &[u8]) -> bool {
+    let mut i = 0;
+    let mut k = 0;
+    while i < raw.len() {
+        let (b, used) = match raw[i] {
+            b'+' => (b' ', 1),
+            b'%' if i + 2 < raw.len() => match (hex_digit(raw[i + 1]), hex_digit(raw[i + 2])) {
+                (Some(h), Some(l)) => ((h << 4) | l, 3),
+                _ => (b'%', 1),
+            },
+            c => (c, 1),
+        };
+        if k >= name.len() || name[k] != b {
+            return false;
+        }
+        k += 1;
+        i += used;
+    }
+    k == name.len()
+}
+
+fn param_values_in<'a, 'n>(
+    buf: &'a [u8],
+    name: &'n [u8],
+) -> impl Iterator<Item = &'a [u8]> + use<'a, 'n> {
+    buf.split(|&b| b == b'&').filter_map(move |pair| {
+        if pair.is_empty() {
+            return None;
+        }
+        match memchr(b'=', pair) {
+            Some(eq) => {
+                let (k, v) = pair.split_at(eq);
+                form_key_eq(k, name).then_some(&v[1..])
+            }
+            None => form_key_eq(pair, name).then_some(&pair[..0]),
+        }
+    })
+}
+
 fn param_lookup<'a>(buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     for pair in buf.split(|&b| b == b'&') {
         if pair.is_empty() {
@@ -170,12 +230,12 @@ fn param_lookup<'a>(buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         match memchr(b'=', pair) {
             Some(eq) => {
                 let (k, v) = pair.split_at(eq);
-                if k == name {
+                if form_key_eq(k, name) {
                     return Some(&v[1..]);
                 }
             }
             None => {
-                if pair == name {
+                if form_key_eq(pair, name) {
                     return Some(&[]);
                 }
             }

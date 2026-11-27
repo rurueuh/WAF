@@ -30,7 +30,7 @@ pub fn detect(input: &[u8]) -> Detection {
     }
 
     for (needle, weight, sig) in SCHEMES {
-        if find_ci(input, needle).is_some() {
+        if find_url_ci(input, needle) {
             confidence += *weight;
             signature = sig;
         }
@@ -124,8 +124,8 @@ fn tag_signature(name: &[u8]) -> &'static str {
 
 fn attr_is_dangerous(body: &[u8]) -> bool {
     has_event_handler(body)
-        || find_ci(body, b"javascript:").is_some()
-        || find_ci(body, b"vbscript:").is_some()
+        || find_url_ci(body, b"javascript:")
+        || find_url_ci(body, b"vbscript:")
         || find_ci(body, b"srcdoc").is_some()
         || find_ci(body, b"formaction").is_some()
         || find_ci(body, b"xlink:href").is_some()
@@ -154,6 +154,30 @@ fn has_event_handler(input: &[u8]) -> bool {
             }
         }
         i += 1;
+    }
+    false
+}
+
+fn find_url_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if !hay.iter().any(|&b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        return find_ci(hay, needle).is_some();
+    }
+    let first = needle[0];
+    'start: for i in 0..hay.len() {
+        if !hay[i].eq_ignore_ascii_case(&first) {
+            continue;
+        }
+        let mut j = i;
+        for &want in needle {
+            while j < hay.len() && matches!(hay[j], b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            if j >= hay.len() || !hay[j].eq_ignore_ascii_case(&want) {
+                continue 'start;
+            }
+            j += 1;
+        }
+        return true;
     }
     false
 }

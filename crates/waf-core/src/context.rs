@@ -72,6 +72,7 @@ impl ExecutionContext {
             FieldId::Version => Value::Bytes(self.request.version().as_bytes()),
             FieldId::ContentType => Value::Bytes(self.request.content_type().unwrap_or(&[])),
             FieldId::UserAgent => self.header(b"user-agent"),
+            FieldId::Headers => self.all_header_values(),
             FieldId::ContentLength => Value::Int(
                 self.request
                     .content_length()
@@ -79,6 +80,18 @@ impl ExecutionContext {
                     .unwrap_or(-1),
             ),
         }
+    }
+
+    pub fn all_header_values(&self) -> Value<'_> {
+        let headers = self.request.headers();
+        if headers.is_empty() {
+            return Value::Bytes(&[]);
+        }
+        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
+        for h in headers {
+            values::push_value(&mut out, &h.value);
+        }
+        Value::List(out.into_bump_slice())
     }
 
     pub fn header(&self, name: &[u8]) -> Value<'_> {
@@ -98,15 +111,21 @@ impl ExecutionContext {
         Value::List(out.into_bump_slice())
     }
 
-    #[inline]
     pub fn param(&self, name: &[u8]) -> Value<'_> {
-        if let Some(v) = self.request.query_param(name) {
-            return Value::Bytes(v);
+        let mut values = self.request.param_values(name);
+        let Some(first) = values.next() else {
+            return Value::Bytes(&[]);
+        };
+        let Some(second) = values.next() else {
+            return Value::Bytes(first);
+        };
+        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
+        values::push_value(&mut out, first);
+        values::push_value(&mut out, second);
+        for v in values {
+            values::push_value(&mut out, v);
         }
-        if let Some(v) = self.request.form_param(name) {
-            return Value::Bytes(v);
-        }
-        Value::Bytes(&[])
+        Value::List(out.into_bump_slice())
     }
 
     #[inline]

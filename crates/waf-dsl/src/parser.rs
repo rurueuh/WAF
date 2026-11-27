@@ -540,6 +540,7 @@ fn field_name(id: &str) -> Option<FieldId> {
         "content_type" => FieldId::ContentType,
         "user_agent" => FieldId::UserAgent,
         "content_length" => FieldId::ContentLength,
+        "headers" => FieldId::Headers,
         _ => return None,
     })
 }

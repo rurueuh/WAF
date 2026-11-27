@@ -64,30 +64,78 @@ fn is_dotdot(segment: &[u8]) -> bool {
     false
 }
 
-pub fn is_sensitive_target(path: &[u8]) -> bool {
-    const NEEDLES: &[&[u8]] = &[
-        b"/etc/passwd",
-        b"/etc/shadow",
-        b"/etc/hosts",
-        b"/proc/self/environ",
-        b"/proc/self/cmdline",
-        b"/windows/win.ini",
-        b"/boot.ini",
-    ];
-    let lower_last = path.len().min(256);
-    let window = &path[path.len() - lower_last..];
-    let mut buf = [0u8; 256];
-    for (i, &b) in window.iter().enumerate() {
-        buf[i] = b.to_ascii_lowercase();
+const SENSITIVE_TARGETS: &[&[&[u8]]] = &[
+    &[b"etc", b"passwd"],
+    &[b"etc", b"shadow"],
+    &[b"etc", b"hosts"],
+    &[b"proc", b"self", b"environ"],
+    &[b"proc", b"self", b"cmdline"],
+    &[b"windows", b"win.ini"],
+    &[b"boot.ini"],
+];
+
+#[derive(Clone)]
+struct Segments<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for Segments<'a> {
+    type Item = (bool, &'a [u8]);
+
+    fn next(&mut self) -> Option<(bool, &'a [u8])> {
+        loop {
+            if self.pos >= self.s.len() {
+                return None;
+            }
+            let start = self.pos;
+            let end = self.s[start..]
+                .iter()
+                .position(|&b| b == b'/' || b == b'\\')
+                .map_or(self.s.len(), |p| start + p);
+            self.pos = end + 1;
+            let seg = &self.s[start..end];
+            if seg.is_empty() || seg == b"." {
+                continue;
+            }
+            return Some((start > 0, seg));
+        }
     }
-    let hay = &buf[..window.len()];
-    NEEDLES.iter().any(|needle| contains(hay, needle))
+}
+
+pub fn is_sensitive_target(path: &[u8]) -> bool {
+    let segs = Segments { s: path, pos: 0 };
+    let mut rest = segs.clone();
+    while let Some((after_sep, first)) = rest.next() {
+        if !after_sep {
+            continue;
+        }
+        'targets: for target in SENSITIVE_TARGETS {
+            if !first.eq_ignore_ascii_case(target[0]) && target.len() > 1 {
+                continue;
+            }
+            if target.len() == 1 {
+                if starts_with_ci(first, target[0]) {
+                    return true;
+                }
+                continue;
+            }
+            let mut tail = rest.clone();
+            for (k, want) in target.iter().enumerate().skip(1) {
+                match tail.next() {
+                    Some((_, seg)) if k == target.len() - 1 && starts_with_ci(seg, want) => {
+                        return true;
+                    }
+                    Some((_, seg)) if seg.eq_ignore_ascii_case(want) => {}
+                    _ => continue 'targets,
+                }
+            }
+        }
+    }
+    false
 }
 
 #[inline]
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return needle.is_empty();
-    }
-    hay.windows(needle.len()).any(|w| w == needle)
+fn starts_with_ci(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }

@@ -126,7 +126,7 @@ rule "jndi-lookup" {
     severity critical
     msg "JNDI lookup string (Log4Shell) in request"
     tags ["rce", "jndi"]
-    when lower(url_decode(uri)) contains "${jndi:" or lower(user_agent) contains "${jndi:" or lower(header("referer")) contains "${jndi:" or lower(header("x-forwarded-for")) contains "${jndi:" or lower(header("cookie")) contains "${jndi:" or lower(body) contains "${jndi:" or lower(url_decode(uri)) matches /\$\{[^}]*\$\{/ or lower(user_agent) matches /\$\{[^}]*\$\{/ {
+    when lower(url_decode(uri)) matches /\$\{\s*jndi\s*:|\$\{[^}]*\$\{/ or lower(user_agent) matches /\$\{\s*jndi\s*:|\$\{[^}]*\$\{/ or lower(url_decode(headers)) matches /\$\{\s*jndi\s*:|\$\{[^}]*\$\{\s*(::-|lower:|upper:|env:|sys:|date:|java:|base64:|main:|ctx:|k8s:|docker:|spring:|jvmrunargs:|web:|bundle:|marker:|sd:|map:|log4j:)/ or lower(body) matches /\$\{\s*jndi\s*:|\$\{[^}]*\$\{\s*(::-|lower:|upper:|env:|sys:|date:|java:|base64:|main:|ctx:|k8s:|docker:|spring:|jvmrunargs:|web:|bundle:|marker:|sd:|map:|log4j:)/ or lower(url_decode(body)) matches /\$\{\s*jndi\s*:|\$\{[^}]*\$\{\s*(::-|lower:|upper:|env:|sys:|date:|java:|base64:|main:|ctx:|k8s:|docker:|spring:|jvmrunargs:|web:|bundle:|marker:|sd:|map:|log4j:)/ {
         block
         score 10
     }

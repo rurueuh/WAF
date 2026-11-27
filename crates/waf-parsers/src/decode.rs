@@ -131,6 +131,11 @@ pub fn html_entity_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             continue;
         }
         let rest = &input[i..];
+        if let Some((cp, used)) = numeric_reference(rest) {
+            push_codepoint(&mut out, cp);
+            i += used;
+            continue;
+        }
         if let Some(semi) = memchr(b';', &rest[..rest.len().min(12)]) {
             let entity = &rest[1..semi];
             if let Some(cp) = named_entity(entity) {
@@ -150,6 +155,34 @@ pub fn html_entity_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
         i += 1;
     }
     out.into_bump_slice()
+}
+
+fn numeric_reference(rest: &[u8]) -> Option<(u32, usize)> {
+    if rest.len() < 3 || rest[0] != b'&' || rest[1] != b'#' {
+        return None;
+    }
+    let hex = (rest[2] | 0x20) == b'x';
+    let start = if hex { 3 } else { 2 };
+    let mut j = start;
+    let mut cp: u32 = 0;
+    while j < rest.len() {
+        let d = match rest[j] {
+            b'0'..=b'9' => (rest[j] - b'0') as u32,
+            b'a'..=b'f' | b'A'..=b'F' if hex => ((rest[j] | 0x20) - b'a' + 10) as u32,
+            _ => break,
+        };
+        cp = cp
+            .saturating_mul(if hex { 16 } else { 10 })
+            .saturating_add(d);
+        j += 1;
+    }
+    if j == start || cp > 0x10FFFF {
+        return None;
+    }
+    if rest.get(j) == Some(&b';') {
+        j += 1;
+    }
+    Some((cp, j))
 }
 
 #[inline]

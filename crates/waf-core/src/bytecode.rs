@@ -48,6 +48,7 @@ pub enum FieldId {
     ContentType,
     UserAgent,
     ContentLength,
+    Headers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
