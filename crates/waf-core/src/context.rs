@@ -71,7 +71,7 @@ impl ExecutionContext {
             FieldId::RemoteAddr => Value::Bytes(self.request.remote_addr()),
             FieldId::Version => Value::Bytes(self.request.version().as_bytes()),
             FieldId::ContentType => Value::Bytes(self.request.content_type().unwrap_or(&[])),
-            FieldId::UserAgent => Value::Bytes(self.request.user_agent().unwrap_or(&[])),
+            FieldId::UserAgent => self.header(b"user-agent"),
             FieldId::ContentLength => Value::Int(
                 self.request
                     .content_length()
@@ -81,9 +81,21 @@ impl ExecutionContext {
         }
     }
 
-    #[inline]
     pub fn header(&self, name: &[u8]) -> Value<'_> {
-        Value::Bytes(self.request.header(name).unwrap_or(&[]))
+        let mut values = self.request.header_values(name);
+        let Some(first) = values.next() else {
+            return Value::Bytes(&[]);
+        };
+        let Some(second) = values.next() else {
+            return Value::Bytes(first);
+        };
+        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
+        values::push_value(&mut out, first);
+        values::push_value(&mut out, second);
+        for v in values {
+            values::push_value(&mut out, v);
+        }
+        Value::List(out.into_bump_slice())
     }
 
     #[inline]

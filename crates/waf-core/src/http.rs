@@ -93,6 +93,16 @@ impl RequestView {
             .map(|h| h.value.as_ref())
     }
 
+    pub fn header_values<'s, 'n>(
+        &'s self,
+        name: &'n [u8],
+    ) -> impl Iterator<Item = &'s [u8]> + use<'s, 'n> {
+        self.headers
+            .iter()
+            .filter(move |h| eq_ignore_case(&h.name, name))
+            .map(|h| h.value.as_ref())
+    }
+
     pub fn header_count(&self, name: &[u8]) -> usize {
         self.headers
             .iter()
@@ -130,18 +140,26 @@ impl RequestView {
     }
 
     pub fn cookie(&self, name: &[u8]) -> Option<&[u8]> {
-        let raw = self.header(b"cookie")?;
-        for pair in raw.split(|&b| b == b';') {
-            let pair = trim(pair);
-            if let Some(eq) = memchr(b'=', pair) {
-                let (k, v) = pair.split_at(eq);
-                if trim(k) == name {
-                    return Some(trim(&v[1..]));
-                }
+        for raw in self.header_values(b"cookie") {
+            if let Some(v) = cookie_in(raw, name) {
+                return Some(v);
             }
         }
         None
     }
+}
+
+fn cookie_in<'a>(raw: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    for pair in raw.split(|&b| b == b';') {
+        let pair = trim(pair);
+        if let Some(eq) = memchr(b'=', pair) {
+            let (k, v) = pair.split_at(eq);
+            if trim(k) == name {
+                return Some(trim(&v[1..]));
+            }
+        }
+    }
+    None
 }
 
 fn param_lookup<'a>(buf: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
@@ -279,4 +297,24 @@ fn trim(mut s: &[u8]) -> &[u8] {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_lookup_reads_every_cookie_header() {
+        let req = RequestView::builder()
+            .header(Bytes::from_static(b"Cookie"), Bytes::from_static(b"a=1"))
+            .header(
+                Bytes::from_static(b"cookie"),
+                Bytes::from_static(b"b=2; c=3"),
+            )
+            .build();
+        assert_eq!(req.cookie(b"a"), Some(&b"1"[..]));
+        assert_eq!(req.cookie(b"c"), Some(&b"3"[..]));
+        assert_eq!(req.cookie(b"d"), None);
+        assert_eq!(req.header_values(b"COOKIE").count(), 2);
+    }
 }
