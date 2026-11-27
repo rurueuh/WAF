@@ -572,6 +572,7 @@ fn transform_name(id: &str) -> Option<TransformOp> {
         "normalize_path" | "normalize_slashes" => TransformOp::NormalizeSlashes,
         "json_values" => TransformOp::JsonValues,
         "multipart_values" => TransformOp::MultipartValues,
+        "json_unescape" => TransformOp::JsonUnescape,
         _ => return None,
     })
 }

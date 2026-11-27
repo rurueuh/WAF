@@ -65,6 +65,7 @@ pub enum TransformOp {
     NormalizeSlashes,
     JsonValues,
     MultipartValues,
+    JsonUnescape,
 }
 
 impl TransformOp {

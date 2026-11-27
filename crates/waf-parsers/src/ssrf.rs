@@ -17,9 +17,10 @@ const WILDCARD_DNS: &[&[u8]] = &[
 
 pub fn detect(input: &[u8]) -> Detection {
     let s = trim(input);
-    if s.is_empty() || s.len() > 4096 {
+    if s.is_empty() {
         return Detection::NONE;
     }
+    let s = &s[..s.len().min(4096)];
     let mut confidence: u32 = 0;
     let mut signature = "ssrf/heuristic";
 

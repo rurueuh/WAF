@@ -119,6 +119,7 @@ impl ExecutionContext {
             TransformOp::NormalizeSlashes => normalize::normalize_slashes(input, b),
             TransformOp::JsonValues => values::json_values(input, b),
             TransformOp::MultipartValues => values::multipart_values(input, b),
+            TransformOp::JsonUnescape => values::json_unescape(input, b),
         }
     }
 

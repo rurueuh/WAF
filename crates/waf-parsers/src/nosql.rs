@@ -27,9 +27,6 @@ const QUERY_OPERATORS: &[&[u8]] = &[
 ];
 
 pub fn detect(input: &[u8]) -> Detection {
-    if input.len() > 8192 {
-        return Detection::NONE;
-    }
     let mut confidence: u32 = 0;
     let mut signature = "nosql/heuristic";
     let mut operators = 0u32;

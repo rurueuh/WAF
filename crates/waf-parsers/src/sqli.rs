@@ -95,6 +95,8 @@ pub fn detect(input: &[u8]) -> Detection {
     detect_masked(input, signals::ALL)
 }
 
+const WINDOW_OVERLAP: usize = 32;
+
 pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
     let mut best = Detection::NONE;
     let mut ts = TokenStream {
@@ -102,6 +104,23 @@ pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
         len: 0,
         truncated: false,
     };
+    let mut offset = 0;
+    while offset < input.len() {
+        let (d, resume) = detect_window(&mut ts, &input[offset..], mask);
+        if d.confidence > best.confidence {
+            best = d;
+        }
+        match resume {
+            Some(r) if r > 0 => offset += r,
+            _ => break,
+        }
+    }
+    best
+}
+
+fn detect_window(ts: &mut TokenStream, input: &[u8], mask: u16) -> (Detection, Option<usize>) {
+    let mut best = Detection::NONE;
+    let mut resume: Option<usize> = None;
     let has_backslash = memchr(b'\\', input).is_some();
     for initial in [None, Some(b'\''), Some(b'"')] {
         if let Some(q) = initial {
@@ -113,14 +132,18 @@ pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
             if !backslash_escapes && !has_backslash {
                 continue;
             }
-            tokenize_into(&mut ts, input, initial, backslash_escapes);
-            let d = score(input, &ts, initial.is_some(), mask);
+            tokenize_into(ts, input, initial, backslash_escapes);
+            if ts.truncated {
+                let at = ts.buf[MAX_TOKENS - WINDOW_OVERLAP].start as usize;
+                resume = Some(resume.map_or(at, |r| r.min(at)));
+            }
+            let d = score(input, ts, initial.is_some(), mask);
             if d.confidence > best.confidence {
                 best = d;
             }
         }
     }
-    best
+    (best, resume)
 }
 
 #[cfg(test)]
@@ -162,7 +185,7 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backsl
         }
         ts.push(Tk::Str, 0, i.min(n));
     }
-    while i < n {
+    while i < n && !ts.truncated {
         let c = input[i];
         match c {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => {

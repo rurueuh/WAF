@@ -191,6 +191,14 @@ fn json_string(s: &[u8], i: usize) -> Option<usize> {
 }
 
 pub fn json_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    json_strings(input, bump, false)
+}
+
+pub fn json_keys_and_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    json_strings(input, bump, true)
+}
+
+fn json_strings<'b>(input: &'b [u8], bump: &'b Bump, keep_keys: bool) -> &'b [u8] {
     let first = skip_ws(input, 0);
     if !matches!(input.get(first), Some(b'{') | Some(b'[')) {
         return &input[..0];
@@ -216,7 +224,8 @@ pub fn json_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             }
         }
         let after = skip_ws(s, end);
-        if s.get(after) == Some(&b':') || out.len() == mark + usize::from(mark > 0) {
+        let is_key = s.get(after) == Some(&b':');
+        if (is_key && !keep_keys) || out.len() == mark + usize::from(mark > 0) {
             out.truncate(mark);
         }
         i = end;
@@ -224,10 +233,32 @@ pub fn json_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     out.into_bump_slice()
 }
 
-#[inline]
-fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+pub fn json_unescape<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    if memchr(b'\\', input).is_none() || !is_json(input) {
+        return input;
+    }
+    let n = input.len();
+    let mut out = BVec::with_capacity_in(n, bump);
+    let mut text = BVec::new_in(bump);
+    let mut i = 0;
+    while i < n {
+        if input[i] != b'"' {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        text.clear();
+        i = decode_json_string(input, i + 1, &mut text);
+        out.push(b'"');
+        for &c in text.iter() {
+            if matches!(c, b'"' | b'\\') {
+                out.push(b'\\');
+            }
+            out.push(c);
+        }
+        out.push(b'"');
+    }
+    out.into_bump_slice()
 }
 
 fn trim_cr(s: &[u8]) -> &[u8] {
@@ -237,20 +268,72 @@ fn trim_cr(s: &[u8]) -> &[u8] {
     }
 }
 
-pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
-    let start = skip_ws(input, 0);
-    let s = &input[start..];
-    if !s.starts_with(b"--") {
-        return &input[..0];
+const MAX_BOUNDARY_CANDIDATES: usize = 8;
+
+fn line_starts(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(0).chain(memchr::memchr_iter(b'\n', s).map(|p| p + 1))
+}
+
+fn boundary_candidates(s: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out: Vec<&[u8]> = Vec::new();
+    for start in line_starts(s) {
+        if start >= s.len() || !s[start..].starts_with(b"--") {
+            continue;
+        }
+        let end = memchr(b'\n', &s[start..]).map_or(s.len(), |p| start + p);
+        let mut line = trim_cr(&s[start..end]);
+        if line.len() > 4 && line.ends_with(b"--") {
+            line = &line[..line.len() - 2];
+        }
+        if line.len() <= 2 || line.len() > 74 || line[2..].iter().any(|&b| b < b' ') {
+            continue;
+        }
+        if !out.contains(&line) {
+            if out.len() == MAX_BOUNDARY_CANDIDATES {
+                return None;
+            }
+            out.push(line);
+        }
     }
-    let line_end = memchr(b'\n', s).unwrap_or(s.len());
-    let boundary = trim_cr(&s[..line_end]);
-    if boundary.len() <= 2 {
-        return &input[..0];
+    Some(out)
+}
+
+fn is_form_field(headers: &[u8]) -> bool {
+    let mut disposition = false;
+    for line in headers.split(|&b| b == b'\n') {
+        let line = trim_cr(line);
+        let Some(colon) = memchr(b':', line) else {
+            continue;
+        };
+        if !line[..colon]
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"content-disposition")
+        {
+            continue;
+        }
+        disposition = true;
+        for param in line[colon + 1..].split(|&b| b == b';').skip(1) {
+            let Some(eq) = memchr(b'=', param) else {
+                continue;
+            };
+            let name = param[..eq].trim_ascii();
+            if name.eq_ignore_ascii_case(b"filename") || name.eq_ignore_ascii_case(b"filename*") {
+                return false;
+            }
+        }
     }
+    disposition
+}
+
+fn parts_with_boundary(s: &[u8], boundary: &[u8], out: &mut BVec<'_, u8>) {
+    let Some(first) = line_starts(s).find(|&p| p < s.len() && s[p..].starts_with(boundary)) else {
+        return;
+    };
     let finder = memmem::Finder::new(boundary);
-    let mut out = BVec::with_capacity_in(s.len(), bump);
-    let mut pos = line_end + 1;
+    let mut pos = match memchr(b'\n', &s[first..]) {
+        Some(p) => first + p + 1,
+        None => return,
+    };
     while pos < s.len() {
         let (hdr_end, sep) = match memmem::find(&s[pos..], b"\r\n\r\n") {
             Some(p) => (pos + p, 4),
@@ -273,8 +356,8 @@ pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             [rest @ .., b'\n'] => rest,
             _ => body,
         });
-        if !contains_ci(headers, b"filename=") && !body.is_empty() {
-            push_value(&mut out, body);
+        if is_form_field(headers) && !body.is_empty() {
+            push_value(out, body);
         }
         match next {
             Some(after) => {
@@ -288,6 +371,18 @@ pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             }
             None => break,
         }
+    }
+}
+
+pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    match boundary_candidates(input) {
+        Some(candidates) => {
+            for boundary in candidates {
+                parts_with_boundary(input, boundary, &mut out);
+            }
+        }
+        None => push_value(&mut out, input),
     }
     out.into_bump_slice()
 }
@@ -345,5 +440,62 @@ mod tests {
         let b = Bump::new();
         assert_eq!(multipart_values(b"{\"a\":1}", &b), b"");
         assert_eq!(multipart_values(b"--\r\n", &b), b"");
+    }
+
+    #[test]
+    fn multipart_skips_preamble_and_follows_every_boundary() {
+        let b = Bump::new();
+        let preamble = b"ignored preamble\r\n--REAL\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\npayload\r\n--REAL--\r\n";
+        assert_eq!(multipart_values(preamble, &b), b"payload");
+        let decoy = b"--FAKE\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--FAKE--\r\n--REAL\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\npayload\r\n--REAL--\r\n";
+        let v = multipart_values(decoy, &b);
+        assert!(
+            v.split(|&c| c == VALUE_SEP).any(|x| x == b"payload"),
+            "{:?}",
+            String::from_utf8_lossy(v)
+        );
+    }
+
+    #[test]
+    fn multipart_only_real_filename_parameters_mark_files() {
+        let b = Bump::new();
+        let fake_header = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\nX-Note: filename=a.txt\r\n\r\npayload\r\n--b--\r\n";
+        assert_eq!(multipart_values(fake_header, &b), b"payload");
+        let fake_param = b"--b\r\nContent-Disposition: form-data; name=\"q\"; x=\"filename=a\"\r\n\r\npayload\r\n--b--\r\n";
+        assert_eq!(multipart_values(fake_param, &b), b"payload");
+        let real_file = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\nBINARY\r\n--b--\r\n";
+        assert_eq!(multipart_values(real_file, &b), b"");
+        let encoded_name = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''a.bin\r\n\r\nBINARY\r\n--b--\r\n";
+        assert_eq!(multipart_values(encoded_name, &b), b"");
+    }
+
+    #[test]
+    fn multipart_needs_content_disposition_and_caps_candidates() {
+        let b = Bump::new();
+        assert_eq!(multipart_values(b"---\nnotes\n\nmore\n---\n", &b), b"");
+        let mut many = Vec::new();
+        for i in 0..=MAX_BOUNDARY_CANDIDATES {
+            many.extend_from_slice(format!("--decoy{i}\r\n").as_bytes());
+        }
+        assert_eq!(multipart_values(&many, &b), &many[..]);
+    }
+
+    #[test]
+    fn json_unescape_decodes_keys_and_keeps_structure() {
+        let b = Bump::new();
+        assert_eq!(
+            json_unescape(br#"{"__proto__":{"a":"q\"x\\y"}}"#, &b),
+            br#"{"__proto__":{"a":"q\"x\\y"}}"#
+        );
+        assert_eq!(json_unescape(b"a=\\u0041", &b), b"a=\\u0041");
+    }
+
+    #[test]
+    fn json_keys_and_values_keeps_keys() {
+        let b = Bump::new();
+        assert_eq!(
+            json_keys_and_values(br#"{"a&id=1":"v","n":1}"#, &b),
+            b"a&id=1\x1ev\x1en"
+        );
     }
 }

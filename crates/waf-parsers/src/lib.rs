@@ -290,6 +290,31 @@ mod tests {
     }
 
     #[test]
+    fn sqli_after_512_quoted_tokens_is_still_scored() {
+        let input = format!("{}1' OR '1'='1' --", "'a' ".repeat(600));
+        assert!(sqli::detect(input.as_bytes()).is_match(DEFAULT_THRESHOLD));
+        let prose = "the quick brown fox jumps over the lazy dog ".repeat(200);
+        assert!(!sqli::detect(prose.as_bytes()).is_match(DEFAULT_THRESHOLD));
+    }
+
+    #[test]
+    fn size_caps_no_longer_hide_attacks() {
+        let pad = "a".repeat(10_000);
+        assert!(
+            nosql::detect(format!(r#"{{"p":"{pad}","u":{{"$ne":null}}}}"#).as_bytes())
+                .is_match(DEFAULT_THRESHOLD)
+        );
+        assert!(
+            ssrf::detect(format!("http://169.254.169.254/latest/?{pad}").as_bytes())
+                .is_match(DEFAULT_THRESHOLD)
+        );
+        assert!(
+            ldap::detect(format!("*)(|(objectClass=*)(cn={pad})").as_bytes())
+                .is_match(DEFAULT_THRESHOLD)
+        );
+    }
+
+    #[test]
     fn sqli_backslash_escape_bypass() {
         let d = sqli::detect(b"\\' OR password=password OR '");
         assert!(d.is_match(DEFAULT_THRESHOLD), "{:?}", d);

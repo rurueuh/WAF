@@ -2,7 +2,7 @@ use crate::Detection;
 use memchr::memchr;
 
 pub fn detect(input: &[u8]) -> Detection {
-    if input.len() > 4096 || memchr(b'(', input).is_none() && memchr(b')', input).is_none() {
+    if memchr(b'(', input).is_none() && memchr(b')', input).is_none() {
         return Detection::NONE;
     }
     let mut confidence: u32 = 0;

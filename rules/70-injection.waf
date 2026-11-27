@@ -103,7 +103,7 @@ rule "xxe" {
     severity critical
     msg "XML external entity or DOCTYPE declaration in request body"
     tags ["xxe", "owasp-a05"]
-    when lower(body) matches /<!entity|<!doctype[^>]*\[/ {
+    when lower(body) matches /<!entity|<!doctype[^>]*(\[|\bsystem\b|\bpublic\b)|<xi:include\b|xmlns:xi\s*=/ {
         block
         score 10
     }
@@ -174,7 +174,7 @@ rule "prototype-pollution-body" {
     severity critical
     msg "JavaScript prototype pollution key in request body (React Server Components / Next.js Server Action exploit chain)"
     tags ["prototype-pollution", "rce", "owasp-a03"]
-    when lower(body) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype|"\$\d+:constructor:constructor"/ or lower(url_decode(body)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ {
+    when lower(body) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype|"\$\d+:constructor:constructor"/ or lower(url_decode(body)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ or lower(json_unescape(body)) matches /__proto__|"constructor"\s*:\s*\{\s*"prototype"\s*:/ {
         block
         score 10
     }
