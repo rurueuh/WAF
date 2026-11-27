@@ -162,7 +162,14 @@ impl ExecutionContext {
             if item_out.is_empty() {
                 continue;
             }
-            values::push_value(&mut out, item_out);
+            if op.yields_list() {
+                if !out.is_empty() {
+                    out.push(values::VALUE_SEP);
+                }
+                out.extend_from_slice(item_out);
+            } else {
+                values::push_value(&mut out, item_out);
+            }
         }
         out.into_bump_slice()
     }

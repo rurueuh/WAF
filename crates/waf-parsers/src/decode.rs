@@ -13,25 +13,10 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 #[inline]
-fn push_codepoint(out: &mut BVec<'_, u8>, cp: u32) {
-    match cp {
-        0x0000..=0x007F => out.push(cp as u8),
-        0x0080..=0x07FF => {
-            out.push(0xC0 | (cp >> 6) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-        0x0800..=0xFFFF => {
-            out.push(0xE0 | (cp >> 12) as u8);
-            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-        _ => {
-            out.push(0xF0 | (cp >> 18) as u8);
-            out.push(0x80 | ((cp >> 12) & 0x3F) as u8);
-            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-    }
+pub(crate) fn push_codepoint(out: &mut BVec<'_, u8>, cp: u32) {
+    let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
 }
 
 #[inline]

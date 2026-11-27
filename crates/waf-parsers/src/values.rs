@@ -12,28 +12,6 @@ fn hex_val(b: u8) -> Option<u32> {
     }
 }
 
-#[inline]
-fn push_utf8(out: &mut BVec<'_, u8>, cp: u32) {
-    match cp {
-        0x0000..=0x007F => out.push(cp as u8),
-        0x0080..=0x07FF => {
-            out.push(0xC0 | (cp >> 6) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-        0x0800..=0xFFFF => {
-            out.push(0xE0 | (cp >> 12) as u8);
-            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-        _ => {
-            out.push(0xF0 | (cp >> 18) as u8);
-            out.push(0x80 | ((cp >> 12) & 0x3F) as u8);
-            out.push(0x80 | ((cp >> 6) & 0x3F) as u8);
-            out.push(0x80 | (cp & 0x3F) as u8);
-        }
-    }
-}
-
 pub const VALUE_SEP: u8 = 0x1E;
 
 pub fn push_value(out: &mut BVec<'_, u8>, value: &[u8]) {
@@ -92,7 +70,7 @@ fn decode_json_string<'b>(s: &[u8], start: usize, out: &mut BVec<'b, u8>) -> usi
                                     }
                                 }
                             }
-                            push_utf8(out, cp);
+                            crate::decode::push_codepoint(out, cp);
                         } else {
                             out.push(b'u');
                         }
@@ -325,6 +303,18 @@ fn is_form_field(headers: &[u8]) -> bool {
     disposition
 }
 
+fn delimiter_at_line_start(s: &[u8], from: usize, finder: &memmem::Finder<'_>) -> Option<usize> {
+    let mut at = from;
+    while let Some(p) = finder.find(&s[at..]) {
+        let pos = at + p;
+        if pos == from || s[pos - 1] == b'\n' {
+            return Some(pos);
+        }
+        at = pos + 1;
+    }
+    None
+}
+
 fn parts_with_boundary(s: &[u8], boundary: &[u8], out: &mut BVec<'_, u8>) {
     let Some(first) = line_starts(s).find(|&p| p < s.len() && s[p..].starts_with(boundary)) else {
         return;
@@ -347,8 +337,8 @@ fn parts_with_boundary(s: &[u8], boundary: &[u8], out: &mut BVec<'_, u8>) {
         if body_start > s.len() {
             break;
         }
-        let (body_end, next) = match finder.find(&s[body_start..]) {
-            Some(p) => (body_start + p, Some(body_start + p + boundary.len())),
+        let (body_end, next) = match delimiter_at_line_start(s, body_start, &finder) {
+            Some(p) => (p, Some(p + boundary.len())),
             None => (s.len(), None),
         };
         let mut body = &s[body_start..body_end];
@@ -433,6 +423,16 @@ mod tests {
         let b = Bump::new();
         let body = b"--x\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' OR 1=1--\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nBINARY<script>\r\n--x\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nhello\r\n--x--\r\n";
         assert_eq!(multipart_values(body, &b), b"1' OR 1=1--\x1ehello");
+    }
+
+    #[test]
+    fn multipart_boundary_inside_a_value_does_not_cut_it() {
+        let b = Bump::new();
+        let body = b"--xyz\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nsafe --xyz then 1' OR 1=1--\r\n--xyz--\r\n";
+        assert_eq!(
+            multipart_values(body, &b),
+            &b"safe --xyz then 1' OR 1=1--"[..]
+        );
     }
 
     #[test]

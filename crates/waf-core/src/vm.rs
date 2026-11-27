@@ -160,7 +160,7 @@ impl Program {
                 }
                 Inst::Transform(op) => {
                     let input = stack.pop();
-                    let out = if op.yields_list() {
+                    let out = if op.yields_list() && !input.is_list() {
                         Value::List(ctx.transform(op, input.as_bytes()))
                     } else if input.is_list() {
                         Value::List(ctx.transform_each(op, input.as_bytes()))
@@ -184,61 +184,79 @@ impl Program {
                     stack.push(Value::Int(confidence as i64));
                 }
                 Inst::Len => {
-                    let a = stack.pop().as_bytes();
-                    stack.push(Value::Int(a.len() as i64));
+                    let a = stack.pop();
+                    let len = match a {
+                        Value::List(b) => b
+                            .split(|&c| c == waf_parsers::values::VALUE_SEP)
+                            .map(<[u8]>::len)
+                            .max()
+                            .unwrap_or(0),
+                        other => other.as_bytes().len(),
+                    };
+                    stack.push(Value::Int(len as i64));
                 }
                 Inst::Contains => {
-                    let needle = stack.pop().as_bytes();
-                    let hay = stack.pop().as_bytes();
-                    stack.push(Value::Bool(memmem::find(hay, needle).is_some()));
+                    let needle = stack.pop();
+                    let hay = stack.pop();
+                    stack.push(Value::Bool(any_pair(hay, needle, |h, n| {
+                        memmem::find(h.as_bytes(), n.as_bytes()).is_some()
+                    })));
                 }
                 Inst::StartsWith => {
-                    let needle = stack.pop().as_bytes();
-                    let hay = stack.pop().as_bytes();
-                    stack.push(Value::Bool(hay.starts_with(needle)));
+                    let needle = stack.pop();
+                    let hay = stack.pop();
+                    stack.push(Value::Bool(any_pair(hay, needle, |h, n| {
+                        h.as_bytes().starts_with(n.as_bytes())
+                    })));
                 }
                 Inst::EndsWith => {
-                    let needle = stack.pop().as_bytes();
-                    let hay = stack.pop().as_bytes();
-                    stack.push(Value::Bool(hay.ends_with(needle)));
+                    let needle = stack.pop();
+                    let hay = stack.pop();
+                    stack.push(Value::Bool(any_pair(hay, needle, |h, n| {
+                        h.as_bytes().ends_with(n.as_bytes())
+                    })));
                 }
                 Inst::Eq => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(a.loose_eq(&b)));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| x.loose_eq(&y))));
                 }
                 Inst::Ne => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(!a.loose_eq(&b)));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| !x.loose_eq(&y))));
                 }
                 Inst::Lt => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(a.ordering(&b).is_lt()));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| x.ordering(&y).is_lt())));
                 }
                 Inst::Le => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(a.ordering(&b).is_le()));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| x.ordering(&y).is_le())));
                 }
                 Inst::Gt => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(a.ordering(&b).is_gt()));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| x.ordering(&y).is_gt())));
                 }
                 Inst::Ge => {
                     let b = stack.pop();
                     let a = stack.pop();
-                    stack.push(Value::Bool(a.ordering(&b).is_ge()));
+                    stack.push(Value::Bool(any_pair(a, b, |x, y| x.ordering(&y).is_ge())));
                 }
                 Inst::Matches(i) => {
-                    let hay = stack.pop().as_bytes();
-                    stack.push(Value::Bool(self.regexes[i as usize].is_match(hay)));
+                    let re = &self.regexes[i as usize];
+                    let hay = stack.pop();
+                    stack.push(Value::Bool(any_item(hay, |h| re.is_match(h.as_bytes()))));
                 }
                 Inst::MatchAny(i) => {
-                    let hay = stack.pop().as_bytes();
-                    stack.push(Value::Bool(self.sets[i as usize].find(hay).is_some()));
+                    let set = &self.sets[i as usize];
+                    let hay = stack.pop();
+                    stack.push(Value::Bool(any_item(hay, |h| {
+                        set.find(h.as_bytes()).is_some()
+                    })));
                 }
                 Inst::Not => {
                     let a = stack.pop();
@@ -302,4 +320,23 @@ impl Program {
             });
         }
     }
+}
+
+#[inline]
+fn any_item<'a>(v: Value<'a>, mut f: impl FnMut(Value<'a>) -> bool) -> bool {
+    match v {
+        Value::List(b) => b
+            .split(|&c| c == waf_parsers::values::VALUE_SEP)
+            .any(|item| f(Value::Bytes(item))),
+        other => f(other),
+    }
+}
+
+#[inline]
+fn any_pair<'a, 'b>(
+    a: Value<'a>,
+    b: Value<'b>,
+    mut f: impl FnMut(Value<'a>, Value<'b>) -> bool,
+) -> bool {
+    any_item(a, |x| any_item(b, |y| f(x, y)))
 }

@@ -20,7 +20,6 @@ pub fn detect(input: &[u8]) -> Detection {
     if s.is_empty() {
         return Detection::NONE;
     }
-    let s = &s[..s.len().min(4096)];
     let mut confidence: u32 = 0;
     let mut signature = "ssrf/heuristic";
 
@@ -68,6 +67,7 @@ pub fn detect(input: &[u8]) -> Detection {
             None => host_port,
         }
     };
+    let host = host.strip_suffix(b".").unwrap_or(host);
     let schemeless = scheme.is_empty() && !s.starts_with(b"//");
     if schemeless && host.iter().filter(|&&b| b == b'.').count() != 3 && parse_ipv4(host).is_some()
     {
@@ -112,6 +112,7 @@ fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
 }
 
 pub fn classify_host(host: &[u8]) -> (u32, &'static str) {
+    let host = host.strip_suffix(b".").unwrap_or(host);
     if host.is_empty() {
         return (0, "");
     }
@@ -290,6 +291,32 @@ mod tests {
 
     fn hit(s: &[u8]) -> bool {
         detect(s).is_match(DEFAULT_THRESHOLD)
+    }
+
+    #[test]
+    fn long_userinfo_does_not_hide_the_host() {
+        let mut p = b"http://".to_vec();
+        p.extend(std::iter::repeat_n(b'a', 5000));
+        p.extend_from_slice(b"@169.254.169.254/");
+        assert!(hit(&p));
+        let mut benign = b"http://".to_vec();
+        benign.extend(std::iter::repeat_n(b'a', 5000));
+        benign.extend_from_slice(b"@example.com/");
+        assert!(!hit(&benign));
+    }
+
+    #[test]
+    fn trailing_dot_hosts() {
+        for p in [
+            &b"http://127.0.0.1./"[..],
+            b"http://localhost./admin",
+            b"http://169.254.169.254./latest",
+            b"http://metadata.google.internal./",
+            b"http://[::1]./",
+        ] {
+            assert!(hit(p), "{}", String::from_utf8_lossy(p));
+        }
+        assert!(!hit(b"http://example.com./"));
     }
 
     #[test]

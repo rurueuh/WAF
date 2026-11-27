@@ -199,7 +199,7 @@ impl Compiler {
         Ok(idx)
     }
 
-    fn intern_set(&mut self, patterns: &[String]) -> Result<u32, DslError> {
+    fn intern_set(&mut self, patterns: &[Vec<u8>]) -> Result<u32, DslError> {
         let ac = AhoCorasick::new(patterns).map_err(|e| DslError::PatternSet(e.to_string()))?;
         let idx = self.sets.len() as u32;
         self.sets.push(ac);
@@ -272,7 +272,7 @@ impl Compiler {
                 self.emit(Inst::LoadCookie(c));
             }
             Expr::Str(s) => {
-                let c = self.intern_bytes(s.as_bytes());
+                let c = self.intern_bytes(s);
                 self.emit(Inst::PushConst(c));
             }
             Expr::Int(n) => {

@@ -84,45 +84,46 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-pub fn string_lit(input: &str) -> IResult<&str, String> {
+pub fn byte_string_lit(input: &str) -> IResult<&str, Vec<u8>> {
     let (input, _) = ws(input)?;
     if !input.starts_with('"') {
         return Err(perr(input));
     }
     let s = &input[1..];
     let b = s.as_bytes();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut i = 0;
     let mut run = 0;
     while i < b.len() {
         match b[i] {
             b'"' => {
-                out.push_str(&s[run..i]);
+                out.extend_from_slice(&b[run..i]);
                 return Ok((&s[i + 1..], out));
             }
             b'\\' => {
-                out.push_str(&s[run..i]);
+                out.extend_from_slice(&b[run..i]);
                 i += 1;
                 if i >= b.len() {
                     break;
                 }
                 match b[i] {
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    b'0' => out.push('\0'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'0' => out.push(0),
                     b'x' if i + 2 < b.len() => {
                         if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                            out.push(((h << 4) | l) as char);
+                            out.push((h << 4) | l);
                             i += 2;
                         } else {
-                            out.push('x');
+                            out.push(b'x');
                         }
                     }
-                    other => out.push(other as char),
+                    other if other.is_ascii() => out.push(other),
+                    _ => {
+                        run = i;
+                        continue;
+                    }
                 }
                 i += 1;
                 run = i;
@@ -131,6 +132,14 @@ pub fn string_lit(input: &str) -> IResult<&str, String> {
         }
     }
     Err(perr(input))
+}
+
+pub fn string_lit(input: &str) -> IResult<&str, String> {
+    let (rest, bytes) = byte_string_lit(input)?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok((rest, s)),
+        Err(_) => Err(perr(input)),
+    }
 }
 
 pub fn regex_lit(input: &str) -> IResult<&str, String> {

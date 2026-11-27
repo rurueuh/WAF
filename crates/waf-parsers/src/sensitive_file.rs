@@ -335,11 +335,17 @@ fn shell_history(segment: &[u8]) -> bool {
         && segment[segment.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
 }
 
+fn occurrences_ci<'a>(segment: &'a [u8], ext: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    segment
+        .windows(ext.len())
+        .enumerate()
+        .filter(move |(_, w)| w.eq_ignore_ascii_case(ext))
+        .map(|(at, _)| at)
+}
+
 fn sql_dump(segment: &[u8]) -> bool {
-    match find_ci(segment, b".sql") {
-        Some(at) => at > 0 && matches!(segment.get(at + 4), None | Some(b'.') | Some(b'~')),
-        None => false,
-    }
+    occurrences_ci(segment, b".sql")
+        .any(|at| at > 0 && matches!(segment.get(at + 4), None | Some(b'.') | Some(b'~')))
 }
 
 fn archive_backup(segment: &[u8]) -> bool {
@@ -353,15 +359,12 @@ fn archive_backup(segment: &[u8]) -> bool {
 }
 
 fn php_source_backup(segment: &[u8]) -> bool {
-    match find_ci(segment, b".php") {
-        Some(at) => {
-            let rest = &segment[at + 4..];
-            PHP_BACKUP_SUFFIXES
-                .iter()
-                .any(|s| rest.eq_ignore_ascii_case(s))
-        }
-        None => false,
-    }
+    occurrences_ci(segment, b".php").any(|at| {
+        let rest = &segment[at + 4..];
+        PHP_BACKUP_SUFFIXES
+            .iter()
+            .any(|s| rest.eq_ignore_ascii_case(s))
+    })
 }
 
 #[cfg(test)]
@@ -371,6 +374,21 @@ mod tests {
 
     fn hit(s: &[u8]) -> bool {
         detect(s).is_match(DEFAULT_THRESHOLD)
+    }
+
+    #[test]
+    fn every_extension_occurrence_is_checked() {
+        for p in [
+            &b"/x.sqlite.sql"[..],
+            b"/backup.sqlbak.sql.gz",
+            b"/config.php.old.php.bak",
+            b"/a.phpx.php~",
+        ] {
+            assert!(hit(p), "{}", String::from_utf8_lossy(p));
+        }
+        for p in [&b"/docs/x.sqlite"[..], b"/index.php", b"/a.phpx.php"] {
+            assert!(!hit(p), "{}", String::from_utf8_lossy(p));
+        }
     }
 
     #[test]

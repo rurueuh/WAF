@@ -71,7 +71,7 @@ pub enum Expr {
     StartsWith(Box<Expr>, Box<Expr>),
     EndsWith(Box<Expr>, Box<Expr>),
     Matches(Box<Expr>, String),
-    AnyOf(Box<Expr>, Vec<String>),
+    AnyOf(Box<Expr>, Vec<Vec<u8>>),
     Detector(Detector, u16, Box<Expr>),
     Transform(TransformOp, Box<Expr>),
     Len(Box<Expr>),
@@ -79,7 +79,7 @@ pub enum Expr {
     Header(String),
     Param(String),
     Cookie(String),
-    Str(String),
+    Str(Vec<u8>),
     Int(i64),
     Bool(bool),
 }

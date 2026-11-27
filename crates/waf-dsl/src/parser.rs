@@ -139,7 +139,7 @@ fn subrule(input: &str) -> IResult<&str, SubRule> {
         }
         if let Ok((rest, _)) = kw("id")(i) {
             let (rest, n) = integer(rest)?;
-            id = Some(n as u32);
+            id = Some(u32::try_from(n).map_err(|_| perr(i))?);
             i = rest;
             continue;
         }
@@ -183,7 +183,7 @@ fn subrule(input: &str) -> IResult<&str, SubRule> {
         }
         if let Ok((rest, _)) = kw("score")(i) {
             let (rest, n) = integer(rest)?;
-            score = Some(n as i32);
+            score = Some(i32::try_from(n).map_err(|_| perr(i))?);
             i = rest;
             continue;
         }
@@ -229,7 +229,7 @@ fn rule(input: &str) -> IResult<&str, Rule> {
         }
         if let Ok((rest, _)) = kw("id")(i) {
             let (rest, n) = integer(rest)?;
-            id = Some(n as u32);
+            id = Some(u32::try_from(n).map_err(|_| perr(i))?);
             i = rest;
             continue;
         }
@@ -320,7 +320,7 @@ fn actions(input: &str) -> IResult<&str, RuleAction> {
         }
         if let Ok((rest, _)) = kw("score")(i) {
             let (rest, n) = integer(rest)?;
-            score = Some(n as i32);
+            score = Some(i32::try_from(n).map_err(|_| perr(i))?);
             i = rest;
             continue;
         }
@@ -421,7 +421,7 @@ fn primary(input: &str) -> IResult<&str, Expr> {
         let (i, _) = sym(")")(i)?;
         return Ok((i, e));
     }
-    if let Ok((i, s)) = string_lit(input) {
+    if let Ok((i, s)) = byte_string_lit(input) {
         return Ok((i, Expr::Str(s)));
     }
     if let Ok((i, n)) = integer(input) {
@@ -496,7 +496,7 @@ fn call_tail<'a>(input: &'a str, name: &'a str) -> IResult<&'a str, Expr> {
         "any_of" => {
             let (i, a) = expr(input)?;
             let (i, _) = sym(",")(i)?;
-            let (i, list) = string_list(i)?;
+            let (i, list) = literal_list(i, byte_string_lit)?;
             let (i, _) = sym(")")(i)?;
             Ok((i, Expr::AnyOf(Box::new(a), list)))
         }
@@ -505,13 +505,17 @@ fn call_tail<'a>(input: &'a str, name: &'a str) -> IResult<&'a str, Expr> {
 }
 
 fn string_list(input: &str) -> IResult<&str, Vec<String>> {
+    literal_list(input, string_lit)
+}
+
+fn literal_list<T>(input: &str, item: fn(&str) -> IResult<&str, T>) -> IResult<&str, Vec<T>> {
     let (mut i, _) = sym("[")(input)?;
     let mut out = Vec::new();
     if let Ok((rest, _)) = sym("]")(i) {
         return Ok((rest, out));
     }
     loop {
-        let (rest, s) = string_lit(i)?;
+        let (rest, s) = item(i)?;
         out.push(s);
         i = rest;
         if let Ok((rest, _)) = sym(",")(i) {
