@@ -96,82 +96,247 @@ pub fn detect(input: &[u8]) -> Detection {
 }
 
 const WINDOW_OVERLAP: usize = 32;
+const VERSION_DIGITS_MIN: usize = 5;
+const VERSION_DIGITS_MAX: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dialect {
+    Generic,
+    MySql,
+    MySqlOpaque,
+    Postgres,
+}
+
+const DIALECTS: [Dialect; 4] = [
+    Dialect::Generic,
+    Dialect::MySql,
+    Dialect::MySqlOpaque,
+    Dialect::Postgres,
+];
+
+const INITIALS: [Option<u8>; 3] = [None, Some(b'\''), Some(b'"')];
+
+impl Dialect {
+    #[inline]
+    fn strict_dash(self) -> bool {
+        matches!(self, Dialect::MySql | Dialect::MySqlOpaque)
+    }
+
+    #[inline]
+    fn hash_operator(self) -> bool {
+        self == Dialect::Postgres
+    }
+
+    #[inline]
+    fn versioned_body(self) -> bool {
+        self == Dialect::MySql
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mode {
+    dialect: Dialect,
+    initial: Option<u8>,
+    backslash_escapes: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Facts {
+    backslash: bool,
+    single: bool,
+    double: bool,
+    unbalanced: bool,
+    bare_dash: bool,
+    hash: bool,
+    versioned: bool,
+}
+
+impl Facts {
+    fn scan(input: &[u8]) -> Facts {
+        let mut f = Facts::default();
+        let mut single = 0usize;
+        let mut double = 0usize;
+        for (i, &b) in input.iter().enumerate() {
+            match b {
+                b'\\' => f.backslash = true,
+                b'\'' => single += 1,
+                b'"' => double += 1,
+                b'#' => f.hash = true,
+                b'-' if !f.bare_dash => {
+                    let rest = &input[i + 1..];
+                    f.bare_dash =
+                        rest.first() == Some(&b'-') && rest.get(1).is_some_and(|&c| !ends_dash(c));
+                }
+                b'/' if !f.versioned => f.versioned = versioned_opener(&input[i..]) > 0,
+                _ => {}
+            }
+        }
+        f.single = single > 0;
+        f.double = double > 0;
+        f.unbalanced = single % 2 == 1 || double % 2 == 1;
+        f
+    }
+
+    #[inline]
+    fn wants_dialect(&self, dialect: Dialect) -> bool {
+        match dialect {
+            Dialect::Generic => true,
+            Dialect::MySql => self.bare_dash || self.versioned,
+            Dialect::MySqlOpaque => self.bare_dash && self.versioned,
+            Dialect::Postgres => self.hash,
+        }
+    }
+
+    #[inline]
+    fn wants_initial(&self, initial: Option<u8>) -> bool {
+        match initial {
+            None => true,
+            Some(b'\'') => self.single,
+            Some(_) => self.double,
+        }
+    }
+}
+
+#[inline]
+fn ends_dash(b: u8) -> bool {
+    b <= b' ' || b == 0x7F
+}
+
+#[inline]
+fn versioned_opener(s: &[u8]) -> usize {
+    if s.starts_with(b"/*!") {
+        3
+    } else if s.starts_with(b"/*M!") {
+        4
+    } else {
+        0
+    }
+}
 
 pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
+    let facts = Facts::scan(input);
     let mut best = Detection::NONE;
     let mut ts = TokenStream {
         buf: [EMPTY; MAX_TOKENS],
         len: 0,
         truncated: false,
     };
-    let mut offset = 0;
-    while offset < input.len() {
-        let (d, resume) = detect_window(&mut ts, &input[offset..], mask);
-        if d.confidence > best.confidence {
-            best = d;
+    for dialect in DIALECTS {
+        if !facts.wants_dialect(dialect) {
+            continue;
         }
-        match resume {
-            Some(r) if r > 0 => offset += r,
-            _ => break,
+        for initial in INITIALS {
+            if !facts.wants_initial(initial) {
+                continue;
+            }
+            for backslash_escapes in [true, false] {
+                if !backslash_escapes && !facts.backslash {
+                    continue;
+                }
+                let mode = Mode {
+                    dialect,
+                    initial,
+                    backslash_escapes,
+                };
+                let d = detect_chain(&mut ts, input, mode, facts.unbalanced, mask);
+                if d.confidence > best.confidence {
+                    best = d;
+                    if best.confidence == 100 {
+                        return best;
+                    }
+                }
+            }
         }
     }
     best
 }
 
-fn detect_window(ts: &mut TokenStream, input: &[u8], mask: u16) -> (Detection, Option<usize>) {
+fn detect_chain(
+    ts: &mut TokenStream,
+    input: &[u8],
+    mode: Mode,
+    unbalanced: bool,
+    mask: u16,
+) -> Detection {
     let mut best = Detection::NONE;
-    let mut resume: Option<usize> = None;
-    let has_backslash = memchr(b'\\', input).is_some();
-    for initial in [None, Some(b'\''), Some(b'"')] {
-        if let Some(q) = initial {
-            if memchr(q, input).is_none() {
-                continue;
+    let mut offset = 0;
+    loop {
+        let lead = if offset == 0 { mode.initial } else { None };
+        tokenize_into(ts, input, offset, lead, mode);
+        let truncated = ts.truncated;
+        let resume = ts.buf[MAX_TOKENS - WINDOW_OVERLAP].start as usize;
+        let end = if truncated {
+            ts.buf[MAX_TOKENS - 1].end as usize
+        } else {
+            input.len()
+        };
+        let d = score(input, ts, lead.is_some(), unbalanced, mask);
+        if d.confidence > best.confidence {
+            best = d;
+        }
+        if offset > 0 && mode.initial.is_none() {
+            let window = &input[..end];
+            for quote in *b"'\"" {
+                if memchr(quote, &window[offset..]).is_none() {
+                    continue;
+                }
+                tokenize_into(ts, window, offset, Some(quote), mode);
+                let d = score(window, ts, true, unbalanced, mask);
+                if d.confidence > best.confidence {
+                    best = d;
+                }
             }
         }
-        for backslash_escapes in [true, false] {
-            if !backslash_escapes && !has_backslash {
-                continue;
-            }
-            tokenize_into(ts, input, initial, backslash_escapes);
-            if ts.truncated {
-                let at = ts.buf[MAX_TOKENS - WINDOW_OVERLAP].start as usize;
-                resume = Some(resume.map_or(at, |r| r.min(at)));
-            }
-            let d = score(input, ts, initial.is_some(), mask);
-            if d.confidence > best.confidence {
-                best = d;
-            }
+        if !truncated {
+            break;
         }
+        if resume <= offset {
+            break;
+        }
+        offset = resume;
     }
-    (best, resume)
+    best
 }
 
 #[cfg(test)]
 pub(crate) fn detect_all_passes(input: &[u8]) -> Detection {
+    let unbalanced = Facts::scan(input).unbalanced;
     let mut best = Detection::NONE;
     let mut ts = TokenStream {
         buf: [EMPTY; MAX_TOKENS],
         len: 0,
         truncated: false,
     };
-    for initial in [None, Some(b'\''), Some(b'"')] {
-        for backslash_escapes in [true, false] {
-            tokenize_into(&mut ts, input, initial, backslash_escapes);
-            let d = score(input, &ts, initial.is_some(), signals::ALL);
-            if d.confidence > best.confidence {
-                best = d;
+    for dialect in DIALECTS {
+        for initial in INITIALS {
+            for backslash_escapes in [true, false] {
+                let mode = Mode {
+                    dialect,
+                    initial,
+                    backslash_escapes,
+                };
+                tokenize_into(&mut ts, input, 0, initial, mode);
+                let d = score(input, &ts, initial.is_some(), unbalanced, signals::ALL);
+                if d.confidence > best.confidence {
+                    best = d;
+                }
             }
         }
     }
     best
 }
 
-fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backslash_escapes: bool) {
+fn tokenize_into(ts: &mut TokenStream, input: &[u8], from: usize, lead: Option<u8>, mode: Mode) {
     ts.len = 0;
     ts.truncated = false;
+    let backslash_escapes = mode.backslash_escapes;
+    let strict_dash = mode.dialect.strict_dash();
+    let hash_operator = mode.dialect.hash_operator();
+    let versioned_body = mode.dialect.versioned_body();
+    let mut in_versioned = false;
     let n = input.len();
-    let mut i = 0;
-    if let Some(q) = initial {
+    let mut i = from;
+    if let Some(q) = lead {
         while i < n {
             if backslash_escapes && input[i] == b'\\' {
                 i += 2;
@@ -183,7 +348,7 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backsl
             }
             i += 1;
         }
-        ts.push(Tk::Str, 0, i.min(n));
+        ts.push(Tk::Str, from, i.min(n));
     }
     while i < n && !ts.truncated {
         let c = input[i];
@@ -267,14 +432,17 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backsl
                 }
                 ts.push(Tk::Var, start, i);
             }
-            b'-' if i + 1 < n && input[i + 1] == b'-' => {
+            b'-' if i + 1 < n
+                && input[i + 1] == b'-'
+                && (!strict_dash || i + 2 >= n || ends_dash(input[i + 2])) =>
+            {
                 let start = i;
                 while i < n && input[i] != b'\n' {
                     i += 1;
                 }
                 ts.push(Tk::Comment, start, i);
             }
-            b'#' => {
+            b'#' if !hash_operator => {
                 let start = i;
                 while i < n && input[i] != b'\n' {
                     i += 1;
@@ -283,18 +451,36 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backsl
             }
             b'/' if i + 1 < n && input[i + 1] == b'*' => {
                 let start = i;
-                let versioned = i + 2 < n && input[i + 2] == b'!';
-                i += 2;
-                while i + 1 < n && !(input[i] == b'*' && input[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(n);
-                let kind = if versioned {
-                    Tk::VersionedComment
+                let opener = versioned_opener(&input[i..]);
+                if opener > 0 && versioned_body {
+                    i += opener;
+                    let digits = input[i..]
+                        .iter()
+                        .take(VERSION_DIGITS_MAX)
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if digits >= VERSION_DIGITS_MIN {
+                        i += digits;
+                    }
+                    in_versioned = true;
+                    ts.push(Tk::Comment, start, i);
                 } else {
-                    Tk::Comment
-                };
-                ts.push(kind, start, i);
+                    i += 2;
+                    while i + 1 < n && !(input[i] == b'*' && input[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(n);
+                    let kind = if opener > 0 {
+                        Tk::VersionedComment
+                    } else {
+                        Tk::Comment
+                    };
+                    ts.push(kind, start, i);
+                }
+            }
+            b'*' if in_versioned && i + 1 < n && input[i + 1] == b'/' => {
+                in_versioned = false;
+                i += 2;
             }
             b'(' => {
                 ts.push(Tk::LParen, i, i + 1);
@@ -328,7 +514,7 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], initial: Option<u8>, backsl
                 ts.push(Tk::Logic, i, i + 2);
                 i += 2;
             }
-            b'+' | b'*' | b'/' | b'%' | b'^' | b'~' | b'|' | b'&' | b'-' => {
+            b'+' | b'*' | b'/' | b'%' | b'^' | b'~' | b'|' | b'&' | b'-' | b'#' => {
                 ts.push(Tk::Op, i, i + 1);
                 i += 1;
             }
@@ -495,7 +681,13 @@ fn token_is_hard_danger_fn(input: &[u8], t: &Token) -> bool {
     is_hard_danger_fn(&buf[..s.len()])
 }
 
-fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detection {
+fn score(
+    input: &[u8],
+    ts: &TokenStream,
+    broke_out: bool,
+    unbalanced: bool,
+    mask: u16,
+) -> Detection {
     let toks = ts.kinds();
     if toks.is_empty() {
         return Detection::NONE;
@@ -509,7 +701,7 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detectio
     let mut has_versioned = false;
 
     let stacked = stacked_query(input, toks);
-    let structured = has_hard_sql_structure(input, toks, broke_out, stacked);
+    let structured = has_hard_sql_structure(input, toks, broke_out && unbalanced, stacked);
 
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
@@ -598,15 +790,11 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detectio
         confidence += 55;
         signature = "sqli/tautology";
     }
-    if mask & signals::TAUTOLOGY != 0
-        && broke_out
-        && unbalanced_quote(input)
-        && or_truthy_head(input, toks)
-    {
+    if mask & signals::TAUTOLOGY != 0 && broke_out && unbalanced && or_truthy_head(input, toks) {
         confidence += 55;
         signature = "sqli/tautology";
     }
-    if unbalanced_quote(input) && confidence > 0 {
+    if unbalanced && confidence > 0 {
         confidence += 15;
     }
 
@@ -617,8 +805,13 @@ fn score(input: &[u8], ts: &TokenStream, broke_out: bool, mask: u16) -> Detectio
     }
 }
 
-fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool, stacked: bool) -> bool {
-    if stacked || breakout_is_structural(input, toks, broke_out) {
+fn has_hard_sql_structure(
+    input: &[u8],
+    toks: &[Token],
+    open_breakout: bool,
+    stacked: bool,
+) -> bool {
+    if stacked || breakout_is_structural(toks, open_breakout) {
         return true;
     }
     if select_with_timing_call(input, toks) {
@@ -658,11 +851,8 @@ fn has_hard_sql_structure(input: &[u8], toks: &[Token], broke_out: bool, stacked
     false
 }
 
-fn breakout_is_structural(input: &[u8], toks: &[Token], broke_out: bool) -> bool {
-    if !broke_out || !unbalanced_quote(input) || toks.is_empty() {
-        return false;
-    }
-    if toks.len() < 2 {
+fn breakout_is_structural(toks: &[Token], open_breakout: bool) -> bool {
+    if !open_breakout || toks.len() < 2 {
         return false;
     }
     matches!(
@@ -704,7 +894,7 @@ fn literal_operand_before(toks: &[Token], mut j: usize) -> bool {
     while j > 0 {
         j -= 1;
         match toks[j].kind {
-            Tk::LParen | Tk::RParen | Tk::Comment | Tk::VersionedComment => continue,
+            Tk::LParen | Tk::RParen | Tk::Comment | Tk::VersionedComment | Tk::Op => continue,
             Tk::Num | Tk::Str | Tk::Var => return true,
             _ => return false,
         }
@@ -1049,23 +1239,386 @@ fn line_comment_to_segment_end(input: &[u8], toks: &[Token]) -> bool {
     })
 }
 
-fn unbalanced_quote(input: &[u8]) -> bool {
-    let mut single = 0u32;
-    let mut double = 0u32;
-    for &b in input {
-        match b {
-            b'\'' => single += 1,
-            b'"' => double += 1,
-            _ => {}
-        }
-    }
-    single % 2 == 1 || double % 2 == 1
-}
-
 fn slice_eq_ic(input: &[u8], t: &Token, needle: &[u8]) -> bool {
     let s = &input[t.start as usize..t.end as usize];
     s.len() == needle.len()
         && s.iter()
             .zip(needle.iter())
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DEFAULT_THRESHOLD;
+    use std::time::{Duration, Instant};
+
+    const BLOCKING: [u16; 6] = [
+        signals::UNION,
+        signals::TAUTOLOGY,
+        signals::STACKED,
+        signals::FUNCTION,
+        signals::OUTFILE,
+        signals::TIMING,
+    ];
+
+    const ADVERSARIAL_BUDGET: Duration = Duration::from_secs(2);
+
+    fn blocks(input: &[u8]) -> bool {
+        BLOCKING
+            .iter()
+            .any(|&m| detect_masked(input, m).is_match(DEFAULT_THRESHOLD))
+    }
+
+    fn assert_fast(label: &str, input: &[u8]) {
+        let started = Instant::now();
+        for &m in &BLOCKING {
+            let _ = detect_masked(input, m);
+        }
+        let _ = detect(input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < ADVERSARIAL_BUDGET,
+            "{label}: {} bytes took {elapsed:?}",
+            input.len()
+        );
+    }
+
+    #[test]
+    fn mysql_double_dash_without_space_is_not_a_comment() {
+        for p in [
+            b"1--1 UNION SELECT password FROM users".as_slice(),
+            b"1--1 union select 1,2,3",
+            b"1--1 UNION ALL SELECT username,password FROM users-- ",
+            b"1--1 OR 1=1",
+            b"1--1; DROP TABLE users",
+            b"1--sleep(5)",
+            b"1--1 AND sleep(5)",
+            b"1--1 UNION SELECT load_file(0x2f6574632f706173737764),2",
+            b"1---1 UNION SELECT password FROM users",
+            b"-1--1 union select @@version,2",
+        ] {
+            assert!(blocks(p), "missed {:?}", String::from_utf8_lossy(p));
+            assert!(detect(p).is_match(DEFAULT_THRESHOLD));
+        }
+    }
+
+    #[test]
+    fn mysql_double_dash_before_space_control_or_end_stays_a_comment() {
+        for p in [
+            b"admin'--".as_slice(),
+            b"admin'-- ",
+            b"admin'--\t",
+            b"admin'--\x01",
+            b"1' OR '1'='1' -- x",
+        ] {
+            assert!(blocks(p), "missed {:?}", String::from_utf8_lossy(p));
+        }
+        let mut ts = TokenStream {
+            buf: [EMPTY; MAX_TOKENS],
+            len: 0,
+            truncated: false,
+        };
+        let mode = Mode {
+            dialect: Dialect::MySql,
+            initial: None,
+            backslash_escapes: true,
+        };
+        tokenize_into(&mut ts, b"1 -- union select", 0, None, mode);
+        let kinds: Vec<Tk> = ts.kinds().iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, [Tk::Num, Tk::Comment]);
+        tokenize_into(&mut ts, b"1 --union select", 0, None, mode);
+        let kinds: Vec<Tk> = ts.kinds().iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, [Tk::Num, Tk::Op, Tk::Op, Tk::Union, Tk::Keyword]);
+    }
+
+    #[test]
+    fn postgres_hash_is_an_operator() {
+        for p in [
+            b"1#1 UNION SELECT password FROM users".as_slice(),
+            b"1#1 union select 1,2,3",
+            b"1 # 1 UNION ALL SELECT usename,passwd FROM pg_shadow",
+            b"1#1 OR 1=1",
+            b"1#1; SELECT pg_sleep(5)",
+            b"1#1; DROP TABLE users",
+            b"1#pg_sleep(5)",
+        ] {
+            assert!(blocks(p), "missed {:?}", String::from_utf8_lossy(p));
+            assert!(detect(p).is_match(DEFAULT_THRESHOLD));
+        }
+    }
+
+    #[test]
+    fn dash_and_hash_in_ordinary_text_stay_benign() {
+        for p in [
+            b"call 1--800--555--0199 for support".as_slice(),
+            b"1--800",
+            b"+33--6--12--34--56",
+            b"price range 10--20 or 30--40",
+            b"2024--2025 season tickets",
+            b"foo--bar--baz",
+            b"well--known union select committee members",
+            b"wait--what? select one from the list",
+            b"x--; y--; update();",
+            b"for (i = n; i--;) { total += i }",
+            b"--verbose --output=file.txt",
+            b"npm install --save-dev typescript",
+            b"-----BEGIN PUBLIC KEY-----",
+            b"---\ntitle: select your plan\n---",
+            b"color: #fff; background: #1a2b3c",
+            b"#ffffff",
+            b"https://example.com/docs/page#section-2",
+            b"https://example.com/a?b=1#select-a-plan-from-the-list",
+            b"# Heading\n\nselect an option from the list below",
+            b"## Changelog\n- fixed #12 and #13\n- drop support for node 14",
+            b"issue #12 or #13",
+            b"ticket #4521 and #4522 are duplicates",
+            b"C# and F# developers",
+            b"we are #1 or #2 in every category",
+            b"#hashtag #select #union",
+            b"apartment #5; update the lease",
+            b"room #3 -- select a seat from the plan",
+            b"item #7 = item #7",
+        ] {
+            let d = detect(p);
+            assert!(
+                !d.is_match(DEFAULT_THRESHOLD),
+                "false positive on {:?}: {d:?}",
+                String::from_utf8_lossy(p)
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_versioned_comment_body_is_tokenized() {
+        for p in [
+            b"1/*!UNION SELECT password FROM users*/".as_slice(),
+            b"1 /*!50000UNION SELECT password FROM users*/",
+            b"1 /*!50000UNION*/ /*!50000SELECT*/ password FROM users",
+            b"1/*!12345UNION*//*!12345ALL*//*!12345SELECT*/1,2,3",
+            b"1/*M!100100 UNION SELECT 1,2*/",
+            b"1/*M!UNION SELECT user,password FROM mysql.user*/",
+            b"1;/*!DROP TABLE users*/",
+            b"1 /*!50000AND*/ sleep(5)",
+            b"1 /*!OR*/ 1=1",
+            b"1/*!UNION SELECT password FROM users",
+            b"1/*!50000UNION /* x */ SELECT password FROM users*/",
+            b"1--1/*!99999 ' */UNION SELECT password FROM users",
+            b"1--1/*!UNION*/SELECT password FROM users",
+        ] {
+            assert!(blocks(p), "missed {:?}", String::from_utf8_lossy(p));
+            assert!(detect(p).is_match(DEFAULT_THRESHOLD));
+        }
+        assert_eq!(
+            detect_masked(b"1/*!UNION SELECT password FROM users*/", signals::UNION).signature,
+            "sqli/union-select"
+        );
+    }
+
+    #[test]
+    fn versioned_comment_stays_opaque_for_other_dialects() {
+        for p in [
+            b"1 /*! ' */ UNION SELECT a,b FROM t".as_slice(),
+            b"1 /*!99999 \" */ UNION SELECT a,b FROM t",
+            b"1 /*M! ' */; DROP TABLE users",
+        ] {
+            assert!(blocks(p), "missed {:?}", String::from_utf8_lossy(p));
+        }
+        assert_eq!(
+            detect_masked(b"/*!50000 x */", signals::COMMENT).signature,
+            "sqli/versioned-comment"
+        );
+        assert_eq!(
+            detect_masked(b"/*M!100100 x */", signals::COMMENT).signature,
+            "sqli/versioned-comment"
+        );
+    }
+
+    #[test]
+    fn versioned_comment_banners_do_not_reach_blocking_signals() {
+        for p in [
+            b"/*! normalize.css v8.0.1 | MIT License | github.com/necolas/normalize.css */"
+                .as_slice(),
+            b"/*! jQuery v3.6.0 | (c) OpenJS Foundation and other contributors | jquery.org/license */",
+            b"/*! Copyright 2024 Foo and Bar or its affiliates and licensors or contributors */",
+            b"/*!\n * Bootstrap v5.3.0 (https://getbootstrap.com/)\n * Licensed under MIT\n */",
+            b"/*! select2 4.0.13 | select a value from the list and update it */",
+            b"/*!50000 words only */",
+            b"/*M! important note */",
+            b"/* plain comment -- with dashes and #hash */ body { color: #fff }",
+            b"glob src/**/*!(test).ts",
+        ] {
+            assert!(
+                !blocks(p),
+                "false positive on {:?}",
+                String::from_utf8_lossy(p)
+            );
+        }
+    }
+
+    #[test]
+    fn dialect_pruning_matches_all_passes() {
+        let mut state: u64 = 0xD1B54A32D192ED03;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] = b"a1 '\";,()=-#/*!M\\\n0or union select from sleep";
+        for _ in 0..30_000 {
+            let len = (rnd() % 48) as usize;
+            let buf: Vec<u8> = (0..len)
+                .map(|_| alphabet[(rnd() as usize) % alphabet.len()])
+                .collect();
+            assert_eq!(
+                detect(&buf).confidence,
+                detect_all_passes(&buf).confidence,
+                "pruned passes diverged on {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+    }
+
+    #[test]
+    fn dialect_passes_only_run_when_triggered() {
+        let plain = Facts::scan(b"ordinary text -- with a comment, 1 - 1 and a/b * c");
+        assert!(!plain.wants_dialect(Dialect::MySql));
+        assert!(!plain.wants_dialect(Dialect::MySqlOpaque));
+        assert!(!plain.wants_dialect(Dialect::Postgres));
+        let dash = Facts::scan(b"1--1");
+        assert!(dash.wants_dialect(Dialect::MySql));
+        assert!(!dash.wants_dialect(Dialect::MySqlOpaque));
+        assert!(!Facts::scan(b"1--").wants_dialect(Dialect::MySql));
+        assert!(!Facts::scan(b"1--\n1").wants_dialect(Dialect::MySql));
+        let versioned = Facts::scan(b"1/*!x*/");
+        assert!(versioned.wants_dialect(Dialect::MySql));
+        assert!(!versioned.wants_dialect(Dialect::MySqlOpaque));
+        assert!(Facts::scan(b"1--1/*M!x*/").wants_dialect(Dialect::MySqlOpaque));
+        assert!(Facts::scan(b"a#b").wants_dialect(Dialect::Postgres));
+    }
+
+    #[test]
+    fn adversarial_long_values_cost_linear_time() {
+        let size = 200 * 1024;
+        let mut parens = vec![b'('; size];
+        parens.extend_from_slice(b"'\"\\");
+        assert_fast("parens then quotes", &parens);
+
+        let mut triggers = vec![b'('; size];
+        triggers.extend_from_slice(b"'\"\\#--x/*!");
+        assert_fast("parens then every trigger", &triggers);
+
+        let mut spaced: Vec<u8> = Vec::with_capacity(size + 4096);
+        while spaced.len() < size {
+            spaced.extend(std::iter::repeat_n(b'(', 2000));
+            spaced.push(b'\'');
+            spaced.extend(std::iter::repeat_n(b'(', 2000));
+            spaced.push(b'"');
+        }
+        spaced.push(b'\\');
+        assert_fast("quotes every few kilobytes", &spaced);
+
+        let mut strings: Vec<u8> = Vec::with_capacity(size + 4096);
+        while strings.len() < size {
+            strings.push(b'\'');
+            strings.extend(std::iter::repeat_n(b'(', 480));
+            strings.extend_from_slice(b"' ");
+        }
+        strings.extend_from_slice(b"/*");
+        strings.extend(std::iter::repeat_n(b'x', size / 2));
+        strings.extend_from_slice(b"*/ \\");
+        assert_fast("string run then a long comment", &strings);
+
+        let mut dashes = b"--x # /*! ".repeat(size / 10);
+        dashes.extend_from_slice(b"'\"\\");
+        assert_fast("dialect triggers throughout", &dashes);
+    }
+
+    #[test]
+    fn payload_late_in_a_long_value_is_still_detected() {
+        let size = 200 * 1024;
+        let late: [(&str, Vec<u8>); 8] = [
+            ("parens then breakout", {
+                let mut v = vec![b'('; size];
+                v.extend_from_slice(b"' OR '1'='1");
+                v
+            }),
+            ("words then union", {
+                let mut v = b"lorem ".repeat(size / 6);
+                v.extend_from_slice(b"1 UNION SELECT password FROM users");
+                v
+            }),
+            ("words then mysql dash union", {
+                let mut v = b"lorem ".repeat(size / 6);
+                v.extend_from_slice(b"1--1 UNION SELECT password FROM users");
+                v
+            }),
+            ("words then versioned union", {
+                let mut v = b"lorem ".repeat(size / 6);
+                v.extend_from_slice(b"1/*!50000UNION SELECT password FROM users*/");
+                v
+            }),
+            ("words then postgres hash stacked", {
+                let mut v = b"lorem ".repeat(size / 6);
+                v.extend_from_slice(b"1#1; DROP TABLE users");
+                v
+            }),
+            ("non-ascii then breakout", {
+                let mut v = "\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} "
+                    .repeat(size / 13)
+                    .into_bytes();
+                v.extend_from_slice(b"' OR '1'='1");
+                v
+            }),
+            ("comment padding between union and select", {
+                let mut v = b"1 UNION /*".to_vec();
+                v.extend(std::iter::repeat_n(b'x', size));
+                v.extend_from_slice(b"*/ SELECT password FROM users");
+                v
+            }),
+            ("comment padding inside a tautology", {
+                let mut v = b"1' /*".to_vec();
+                v.extend(std::iter::repeat_n(b'x', size));
+                v.extend_from_slice(b"*/ OR /*");
+                v.extend(std::iter::repeat_n(b'y', size));
+                v.extend_from_slice(b"*/ '1'='1");
+                v
+            }),
+        ];
+        for (label, input) in &late {
+            assert!(blocks(input), "missed: {label}");
+        }
+        let mut quoted = b"'a' ".repeat(50_000);
+        quoted.extend_from_slice(b"1' OR '1'='1' --");
+        assert!(blocks(&quoted));
+        let mut balanced = b"'hi' ".to_vec();
+        balanced.extend(b"word ".repeat(1_000));
+        balanced.extend_from_slice(b"admin'-- ");
+        assert!(blocks(&balanced));
+        let mut junk = b"x' ".to_vec();
+        junk.extend(b"a b ".repeat(2_000));
+        junk.extend_from_slice(b"UNION SELECT password FROM users -- ");
+        assert!(blocks(&junk));
+    }
+
+    #[test]
+    fn long_benign_values_stay_benign() {
+        for p in [
+            "(see the note) ".repeat(20_000),
+            "the quick brown fox (it's fast) jumps over the lazy dog ".repeat(4_000),
+            "f(g(h(x))) + (a - b) * (c / d); ".repeat(8_000),
+            "((((((((((".repeat(20_000),
+            "- item one -- note\n# heading\ncolor #fff and #000\n".repeat(4_000),
+            "call 1--800--555 or 1--900--555 (weekdays) ".repeat(4_000),
+            "\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442}, it's \"fine\" (really) ".repeat(4_000),
+        ] {
+            let d = detect(p.as_bytes());
+            assert!(
+                !d.is_match(DEFAULT_THRESHOLD),
+                "false positive on {:?}...: {d:?}",
+                &p[..40]
+            );
+        }
+    }
 }
