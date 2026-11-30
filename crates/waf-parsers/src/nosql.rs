@@ -123,4 +123,37 @@ mod tests {
             assert!(!hit(p), "false positive {}", String::from_utf8_lossy(p));
         }
     }
+
+    #[test]
+    fn json_escaped_operator_keys_are_found_after_json_unescape() {
+        let bump = bumpalo::Bump::new();
+        for p in [
+            &br#"{"username":"admin","password":{"\u0024ne":null}}"#[..],
+            br#"{"password":{"\u0024\u006ee":null}}"#,
+            br#"{"user":{"\U0024gt":""},"pass":{"$\u0067t":""}}"#,
+            br#"{"a":{"\u0024where":"this.a == 1"}}"#,
+            b"--b\r\nContent-Disposition: form-data; name=\"filter\"\r\n\r\n{\"password\":{\"\\u0024ne\":null}}\r\n--b--\r\n",
+        ] {
+            let decoded = crate::values::json_unescape(p, &bump);
+            assert!(hit(decoded), "missed {}", String::from_utf8_lossy(p));
+        }
+    }
+
+    #[test]
+    fn json_escapes_in_benign_bodies_pass_after_json_unescape() {
+        let bump = bumpalo::Bump::new();
+        for p in [
+            &br#"{"note":"price \u0024100","path":"C:\\Users\\$ne"}"#[..],
+            br#"{"text":"caf\u00e9 \u0024 5","tab":"a\tb"}"#,
+            br#"{"quote":"he said \"hi\" for \u002442"}"#,
+            b"comment=back\\slash+%24gt",
+        ] {
+            let decoded = crate::values::json_unescape(p, &bump);
+            assert!(
+                !hit(decoded),
+                "false positive {}",
+                String::from_utf8_lossy(p)
+            );
+        }
+    }
 }

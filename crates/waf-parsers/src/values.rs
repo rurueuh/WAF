@@ -40,45 +40,48 @@ fn hex4(s: &[u8], at: usize) -> Option<u32> {
     Some(v)
 }
 
-fn decode_json_string<'b>(s: &[u8], start: usize, out: &mut BVec<'b, u8>) -> usize {
+fn decode_json_escape(s: &[u8], at: usize, out: &mut BVec<'_, u8>) -> usize {
+    let n = s.len();
+    let mut i = at;
+    match s[i] {
+        b'n' => out.push(b'\n'),
+        b't' => out.push(b'\t'),
+        b'r' => out.push(b'\r'),
+        b'b' => out.push(0x08),
+        b'f' => out.push(0x0C),
+        b'u' => {
+            if let Some(hi) = hex4(s, i + 1) {
+                i += 4;
+                let mut cp = hi;
+                if (0xD800..=0xDBFF).contains(&hi)
+                    && i + 2 < n
+                    && s[i + 1] == b'\\'
+                    && s[i + 2] == b'u'
+                {
+                    if let Some(lo) = hex4(s, i + 3) {
+                        if (0xDC00..=0xDFFF).contains(&lo) {
+                            cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                }
+                crate::decode::push_codepoint(out, cp);
+            } else {
+                out.push(b'u');
+            }
+        }
+        other => out.push(other),
+    }
+    i + 1
+}
+
+fn decode_json_string(s: &[u8], start: usize, out: &mut BVec<'_, u8>) -> usize {
     let n = s.len();
     let mut i = start;
     while i < n {
         match s[i] {
             b'"' => return i + 1,
-            b'\\' if i + 1 < n => {
-                i += 1;
-                match s[i] {
-                    b'n' => out.push(b'\n'),
-                    b't' => out.push(b'\t'),
-                    b'r' => out.push(b'\r'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0C),
-                    b'u' => {
-                        if let Some(hi) = hex4(s, i + 1) {
-                            i += 4;
-                            let mut cp = hi;
-                            if (0xD800..=0xDBFF).contains(&hi)
-                                && i + 2 < n
-                                && s[i + 1] == b'\\'
-                                && s[i + 2] == b'u'
-                            {
-                                if let Some(lo) = hex4(s, i + 3) {
-                                    if (0xDC00..=0xDFFF).contains(&lo) {
-                                        cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                                        i += 6;
-                                    }
-                                }
-                            }
-                            crate::decode::push_codepoint(out, cp);
-                        } else {
-                            out.push(b'u');
-                        }
-                    }
-                    other => out.push(other),
-                }
-                i += 1;
-            }
+            b'\\' if i + 1 < n => i = decode_json_escape(s, i + 1, out),
             c => {
                 out.push(c);
                 i += 1;
@@ -212,30 +215,26 @@ fn json_strings<'b>(input: &'b [u8], bump: &'b Bump, keep_keys: bool) -> &'b [u8
 }
 
 pub fn json_unescape<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
-    if memchr(b'\\', input).is_none() || !is_json(input) {
+    if memchr(b'\\', input).is_none() {
         return input;
     }
     let n = input.len();
     let mut out = BVec::with_capacity_in(n, bump);
-    let mut text = BVec::new_in(bump);
     let mut i = 0;
-    while i < n {
-        if input[i] != b'"' {
-            out.push(input[i]);
-            i += 1;
-            continue;
+    while let Some(p) = memchr(b'\\', &input[i..]) {
+        let at = i + p;
+        out.extend_from_slice(&input[i..at]);
+        i = at;
+        if at + 1 == n {
+            break;
         }
-        text.clear();
-        i = decode_json_string(input, i + 1, &mut text);
-        out.push(b'"');
-        for &c in text.iter() {
-            if matches!(c, b'"' | b'\\') {
-                out.push(b'\\');
-            }
-            out.push(c);
+        let mark = out.len();
+        i = decode_json_escape(input, at + 1, &mut out);
+        if out.len() == mark + 1 && matches!(out[mark], b'"' | b'\\') {
+            out.insert(mark, b'\\');
         }
-        out.push(b'"');
     }
+    out.extend_from_slice(&input[i..]);
     out.into_bump_slice()
 }
 
@@ -247,15 +246,32 @@ fn trim_cr(s: &[u8]) -> &[u8] {
 }
 
 const MAX_BOUNDARY_CANDIDATES: usize = 8;
+const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
+const MAX_PARTS_PER_BOUNDARY: usize = 1024;
+const DISPOSITION: &[u8] = b"content-disposition";
 
 fn line_starts(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
     std::iter::once(0).chain(memchr::memchr_iter(b'\n', s).map(|p| p + 1))
 }
 
-fn boundary_candidates(s: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut out: Vec<&[u8]> = Vec::new();
+struct Candidates<'a> {
+    lines: [&'a [u8]; MAX_BOUNDARY_CANDIDATES],
+    len: usize,
+}
+
+impl<'a> Candidates<'a> {
+    fn as_slice(&self) -> &[&'a [u8]] {
+        &self.lines[..self.len]
+    }
+}
+
+fn boundary_candidates(s: &[u8]) -> Option<Candidates<'_>> {
+    let mut out = Candidates {
+        lines: [&[]; MAX_BOUNDARY_CANDIDATES],
+        len: 0,
+    };
     for start in line_starts(s) {
-        if start >= s.len() || !s[start..].starts_with(b"--") {
+        if !s[start..].starts_with(b"--") {
             continue;
         }
         let end = memchr(b'\n', &s[start..]).map_or(s.len(), |p| start + p);
@@ -263,44 +279,95 @@ fn boundary_candidates(s: &[u8]) -> Option<Vec<&[u8]>> {
         if line.len() > 4 && line.ends_with(b"--") {
             line = &line[..line.len() - 2];
         }
-        if line.len() <= 2 || line.len() > 74 || line[2..].iter().any(|&b| b < b' ') {
+        if line.len() <= 2 || out.as_slice().contains(&line) {
             continue;
         }
-        if !out.contains(&line) {
-            if out.len() == MAX_BOUNDARY_CANDIDATES {
-                return None;
-            }
-            out.push(line);
+        if out.len == MAX_BOUNDARY_CANDIDATES {
+            return None;
         }
+        out.lines[out.len] = line;
+        out.len += 1;
     }
     Some(out)
 }
 
-fn is_form_field(headers: &[u8]) -> bool {
-    let mut disposition = false;
+fn parameter_end(value: &[u8], from: usize, escapes: bool) -> usize {
+    let mut quoted = false;
+    let mut i = from;
+    while i < value.len() {
+        match value[i] {
+            b'\\' if quoted && escapes => i += 1,
+            b'"' => quoted = !quoted,
+            b';' if !quoted => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    value.len()
+}
+
+fn names_file(value: &[u8], escapes: bool) -> bool {
+    let mut named = false;
+    let mut at = parameter_end(value, 0, escapes) + 1;
+    while at < value.len() {
+        let end = parameter_end(value, at, escapes);
+        let parameter = &value[at..end];
+        at = end + 1;
+        let Some(eq) = memchr(b'=', parameter) else {
+            continue;
+        };
+        let name = parameter[..eq].trim_ascii();
+        let extended = name.eq_ignore_ascii_case(b"filename*");
+        if !extended && !name.eq_ignore_ascii_case(b"filename") {
+            continue;
+        }
+        let mut text = parameter[eq + 1..].trim_ascii();
+        if let Some(inner) = text.strip_prefix(b"\"") {
+            text = inner.strip_suffix(b"\"").unwrap_or(inner);
+        }
+        if extended {
+            text = text.rsplit(|&b| b == b'\'').next().unwrap_or(text);
+        }
+        if text.is_empty() {
+            return false;
+        }
+        named = true;
+    }
+    named
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartKind {
+    Unnamed,
+    Field,
+    File,
+}
+
+fn part_kind(headers: &[u8]) -> PartKind {
+    let mut kind = PartKind::Unnamed;
     for line in headers.split(|&b| b == b'\n') {
         let line = trim_cr(line);
         let Some(colon) = memchr(b':', line) else {
             continue;
         };
-        if !line[..colon]
-            .trim_ascii()
-            .eq_ignore_ascii_case(b"content-disposition")
-        {
+        if !line[..colon].trim_ascii().eq_ignore_ascii_case(DISPOSITION) {
             continue;
         }
-        disposition = true;
-        for param in line[colon + 1..].split(|&b| b == b';').skip(1) {
-            let Some(eq) = memchr(b'=', param) else {
-                continue;
-            };
-            let name = param[..eq].trim_ascii();
-            if name.eq_ignore_ascii_case(b"filename") || name.eq_ignore_ascii_case(b"filename*") {
-                return false;
-            }
+        let value = &line[colon + 1..];
+        if !(names_file(value, true) && names_file(value, false)) {
+            return PartKind::Field;
         }
+        kind = PartKind::File;
     }
-    disposition
+    kind
+}
+
+fn mentions_disposition(s: &[u8]) -> bool {
+    memchr::memchr_iter(b':', s).any(|colon| {
+        let name = s[..colon].trim_ascii_end();
+        name.len() >= DISPOSITION.len()
+            && name[name.len() - DISPOSITION.len()..].eq_ignore_ascii_case(DISPOSITION)
+    })
 }
 
 fn delimiter_at_line_start(s: &[u8], from: usize, finder: &memmem::Finder<'_>) -> Option<usize> {
@@ -315,64 +382,116 @@ fn delimiter_at_line_start(s: &[u8], from: usize, finder: &memmem::Finder<'_>) -
     None
 }
 
-fn parts_with_boundary(s: &[u8], boundary: &[u8], out: &mut BVec<'_, u8>) {
-    let Some(first) = line_starts(s).find(|&p| p < s.len() && s[p..].starts_with(boundary)) else {
+enum HeaderEnd {
+    Blank {
+        headers_end: usize,
+        body_start: usize,
+    },
+    Boundary(usize),
+    Truncated,
+    TooLong,
+}
+
+fn header_end(s: &[u8], from: usize, boundary: &[u8]) -> HeaderEnd {
+    let limit = s.len().min(from + MAX_PART_HEADER_BYTES);
+    let mut line = from;
+    while line < limit {
+        if s[line..].starts_with(boundary) {
+            return HeaderEnd::Boundary(line);
+        }
+        let Some(p) = memchr(b'\n', &s[line..limit]) else {
+            break;
+        };
+        let end = line + p;
+        if trim_cr(&s[line..end]).is_empty() {
+            return HeaderEnd::Blank {
+                headers_end: line,
+                body_start: end + 1,
+            };
+        }
+        line = end + 1;
+    }
+    if limit < s.len() {
+        HeaderEnd::TooLong
+    } else {
+        HeaderEnd::Truncated
+    }
+}
+
+struct PartScan {
+    named: bool,
+    incomplete: bool,
+}
+
+fn parts_with_boundary(s: &[u8], boundary: &[u8], scan: &mut PartScan, out: &mut BVec<'_, u8>) {
+    let Some(mut at) = line_starts(s).find(|&p| s[p..].starts_with(boundary)) else {
         return;
     };
     let finder = memmem::Finder::new(boundary);
-    let mut pos = match memchr(b'\n', &s[first..]) {
-        Some(p) => first + p + 1,
-        None => return,
-    };
-    while pos < s.len() {
-        let (hdr_end, sep) = match memmem::find(&s[pos..], b"\r\n\r\n") {
-            Some(p) => (pos + p, 4),
-            None => match memmem::find(&s[pos..], b"\n\n") {
-                Some(p) => (pos + p, 2),
-                None => break,
-            },
+    for _ in 0..MAX_PARTS_PER_BOUNDARY {
+        let Some(newline) = memchr(b'\n', &s[at..]) else {
+            return;
         };
-        let headers = &s[pos..hdr_end];
-        let body_start = hdr_end + sep;
-        if body_start > s.len() {
-            break;
-        }
-        let (body_end, next) = match delimiter_at_line_start(s, body_start, &finder) {
-            Some(p) => (p, Some(p + boundary.len())),
-            None => (s.len(), None),
-        };
-        let mut body = &s[body_start..body_end];
-        body = trim_cr(match body {
-            [rest @ .., b'\n'] => rest,
-            _ => body,
-        });
-        if is_form_field(headers) && !body.is_empty() {
-            push_value(out, body);
-        }
-        match next {
-            Some(after) => {
-                if s[after..].starts_with(b"--") {
-                    break;
-                }
-                pos = match memchr(b'\n', &s[after..]) {
-                    Some(p) => after + p + 1,
-                    None => break,
-                };
+        let pos = at + newline + 1;
+        match header_end(s, pos, boundary) {
+            HeaderEnd::Truncated => return,
+            HeaderEnd::TooLong => {
+                scan.incomplete = true;
+                return;
             }
-            None => break,
+            HeaderEnd::Boundary(next) => {
+                if part_kind(&s[pos..next]) != PartKind::Unnamed {
+                    scan.incomplete = true;
+                    return;
+                }
+                at = next;
+            }
+            HeaderEnd::Blank {
+                headers_end,
+                body_start,
+            } => {
+                let next = delimiter_at_line_start(s, body_start, &finder);
+                let body = &s[body_start..next.unwrap_or(s.len())];
+                let body = trim_cr(match body {
+                    [rest @ .., b'\n'] => rest,
+                    _ => body,
+                });
+                match part_kind(&s[pos..headers_end]) {
+                    PartKind::Unnamed => {}
+                    PartKind::File => scan.named = true,
+                    PartKind::Field => {
+                        scan.named = true;
+                        if !body.is_empty() {
+                            push_value(out, body);
+                        }
+                    }
+                }
+                let Some(next) = next else {
+                    return;
+                };
+                at = next;
+            }
         }
     }
+    scan.incomplete = true;
 }
 
 pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     let mut out = BVec::with_capacity_in(input.len(), bump);
-    match boundary_candidates(input) {
-        Some(candidates) => {
-            for boundary in candidates {
-                parts_with_boundary(input, boundary, &mut out);
-            }
-        }
-        None => push_value(&mut out, input),
+    let Some(candidates) = boundary_candidates(input) else {
+        push_value(&mut out, input);
+        return out.into_bump_slice();
+    };
+    let mut scan = PartScan {
+        named: false,
+        incomplete: false,
+    };
+    for boundary in candidates.as_slice() {
+        parts_with_boundary(input, boundary, &mut scan, &mut out);
+    }
+    let unparsed = !scan.named && candidates.len > 0 && mentions_disposition(input);
+    if scan.incomplete || unparsed {
+        push_value(&mut out, input);
     }
     out.into_bump_slice()
 }
@@ -487,7 +606,7 @@ mod tests {
             json_unescape(br#"{"__proto__":{"a":"q\"x\\y"}}"#, &b),
             br#"{"__proto__":{"a":"q\"x\\y"}}"#
         );
-        assert_eq!(json_unescape(b"a=\\u0041", &b), b"a=\\u0041");
+        assert_eq!(json_unescape(b"a=\\u0041", &b), b"a=A");
     }
 
     #[test]
@@ -496,6 +615,201 @@ mod tests {
         assert_eq!(
             json_keys_and_values(br#"{"a&id=1":"v","n":1}"#, &b),
             b"a&id=1\x1ev\x1en"
+        );
+    }
+
+    fn field(disposition: &str, value: &str) -> Vec<u8> {
+        format!("--b\r\nContent-Disposition: {disposition}\r\n\r\n{value}\r\n--b--\r\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn multipart_quoted_parameter_cannot_fake_a_filename() {
+        let b = Bump::new();
+        let hidden = b"--b\r\nContent-Disposition: form-data; name=\"q\"; x=\"y;filename=z&\"\r\n\r\n1 UNION SELECT password FROM users\r\n--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nok\r\n--b--\r\n";
+        assert_eq!(
+            multipart_values(hidden, &b),
+            b"1 UNION SELECT password FROM users\x1eok"
+        );
+        for disposition in [
+            r#"form-data; name="q"; x="a\"; filename=\"z""#,
+            r#"form-data; name="q"; x="y\"; filename="z""#,
+            r#"form-data; name="q"; x="y\\"; y="; filename=z""#,
+            r#"form-data; name="q"; filename="""#,
+            r#"form-data; name="q"; filename="#,
+            r#"form-data; name="q"; filename*=UTF-8''"#,
+            r#"form-data; name="q"; filename="a.bin"; filename="""#,
+            r#""form-data; filename=z"; name="q""#,
+            r#"form-data; name="q; filename="z"#,
+        ] {
+            let body = field(disposition, "payload");
+            assert_eq!(multipart_values(&body, &b), b"payload", "{disposition}");
+        }
+        let two_headers = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Disposition: form-data; name=\"q\"; filename=\"z\"\r\n\r\npayload\r\n--b--\r\n";
+        assert_eq!(multipart_values(two_headers, &b), b"payload");
+    }
+
+    #[test]
+    fn multipart_real_file_parts_stay_skipped() {
+        let b = Bump::new();
+        for disposition in [
+            r#"form-data; name="f"; filename="a.bin""#,
+            r#"form-data; name="f"; filename="a;b.bin""#,
+            r#"form-data; name="f"; filename="a\"b.bin""#,
+            r#"form-data; name="f"; filename="C:\dir\a.bin""#,
+            r#"form-data; name="f"; filename=a.bin"#,
+            r#"form-data; name="f"; FileName = "A.BIN""#,
+            r#"form-data; filename="a.bin"; name="f""#,
+            r#"form-data; name="f"; filename*=UTF-8''a%20b.bin"#,
+            r#"form-data; name="f"; filename="a.bin"; filename*=UTF-8''a.bin"#,
+        ] {
+            let body = field(disposition, "BINARY' OR 1=1--<script>");
+            assert_eq!(multipart_values(&body, &b), b"", "{disposition}");
+        }
+        let upload = b"--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nholiday\r\n--b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xe0' OR 1=1--\r\n--b--\r\n";
+        assert_eq!(multipart_values(upload, &b), b"holiday");
+    }
+
+    #[test]
+    fn multipart_accepts_long_and_unusual_boundaries() {
+        let b = Bump::new();
+        for boundary in ["a".repeat(80), "a".repeat(250), "x\ty z".to_string()] {
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' OR 1=1--\r\n--{boundary}--\r\n"
+            );
+            assert_eq!(
+                multipart_values(body.as_bytes(), &b),
+                b"1' OR 1=1--",
+                "boundary of {} bytes",
+                boundary.len()
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_that_cannot_be_parsed_is_inspected_raw() {
+        let b = Bump::new();
+        let no_blank_line =
+            b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n1' OR 1=1--\r\n--b--\r\n";
+        assert_eq!(multipart_values(no_blank_line, &b), &no_blank_line[..]);
+        let long_headers = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"q\"\r\nX-Pad: {}\r\n\r\n1' OR 1=1--\r\n--b--\r\n",
+            "a".repeat(MAX_PART_HEADER_BYTES)
+        );
+        assert_eq!(
+            multipart_values(long_headers.as_bytes(), &b),
+            long_headers.as_bytes()
+        );
+        let mut many = String::new();
+        for i in 0..MAX_PARTS_PER_BOUNDARY + 10 {
+            many.push_str(&format!(
+                "--b\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv{i}\r\n"
+            ));
+        }
+        many.push_str(
+            "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n1' OR 1=1--\r\n--b--\r\n",
+        );
+        let values = multipart_values(many.as_bytes(), &b);
+        assert!(values.ends_with(many.as_bytes()));
+        assert!(values.starts_with(b"v0\x1ev1\x1e"));
+    }
+
+    #[test]
+    fn multipart_benign_bodies_do_not_fall_back_to_raw() {
+        let b = Bump::new();
+        let file_only = field(r#"form-data; name="f"; filename="a.bin""#, "BINARY");
+        assert_eq!(multipart_values(&file_only, &b), b"");
+        let empty_field = field(r#"form-data; name="q""#, "");
+        assert_eq!(multipart_values(&empty_field, &b), b"");
+        let prose = b"--- notes\nContent-Disposition is a header\n\nmore\n";
+        assert_eq!(multipart_values(prose, &b), b"");
+        let no_boundary = b"Content-Disposition: form-data; name=\"q\"\r\n\r\nvalue";
+        assert_eq!(multipart_values(no_boundary, &b), b"");
+    }
+
+    #[test]
+    fn multipart_closing_delimiter_does_not_end_parsing() {
+        let b = Bump::new();
+        let body = b"--x--\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--x--\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\npayload\r\n";
+        assert_eq!(multipart_values(body, &b), b"hello\x1epayload");
+    }
+
+    #[test]
+    fn multipart_part_without_blank_line_does_not_swallow_the_next() {
+        let b = Bump::new();
+        let body =
+            b"--b\nX-Empty: 1\n--b\nContent-Disposition: form-data; name=\"q\"\n\npayload\n--b--\n";
+        assert_eq!(multipart_values(body, &b), b"payload");
+    }
+
+    fn timed(body: &[u8]) -> (std::time::Duration, usize) {
+        let b = Bump::new();
+        let started = std::time::Instant::now();
+        let len = multipart_values(body, &b).len();
+        (started.elapsed(), len)
+    }
+
+    #[test]
+    fn multipart_adversarial_bodies_parse_in_linear_time() {
+        let mut ladder = Vec::new();
+        for n in 1..=MAX_BOUNDARY_CANDIDATES {
+            ladder.extend_from_slice(format!("--{}\n", "b".repeat(n)).as_bytes());
+        }
+        let mut blank_parts = ladder.clone();
+        while blank_parts.len() < 128 * 1024 {
+            blank_parts.extend_from_slice(b"--bbbbbbbb\n\n\n");
+        }
+        let mut unterminated = ladder.clone();
+        while unterminated.len() < 128 * 1024 {
+            unterminated.extend_from_slice(b"--bbbbbbbb\nX: y\n");
+        }
+        let mut one_long_header = ladder;
+        while one_long_header.len() < 128 * 1024 {
+            one_long_header.extend_from_slice(b"--bbbbbbbb\r\nX: y\r\n\r\nv\n\n");
+        }
+        for body in [&blank_parts, &unterminated, &one_long_header] {
+            let (elapsed, len) = timed(body);
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{elapsed:?}"
+            );
+            assert_eq!(len, body.len());
+        }
+    }
+
+    #[test]
+    fn json_unescape_does_not_need_a_valid_document() {
+        let b = Bump::new();
+        let has = |hay: &[u8], needle: &[u8]| memmem::find(hay, needle).is_some();
+        let deep = format!(
+            r#"{{"\u005f_proto__":{{"isAdmin":true}},"pad":{}{}}}"#,
+            "[".repeat(66),
+            "]".repeat(66)
+        );
+        assert!(has(json_unescape(deep.as_bytes(), &b), b"\"__proto__\""));
+        let multipart = b"--b\r\nContent-Disposition: form-data; name=\"0\"\r\n\r\n{\"\\u005F\\u005fproto__\":{\"x\":1},\"status\":\"resolved_mod\\u0065l\"}\r\n--b--\r\n";
+        let decoded = json_unescape(multipart, &b);
+        assert!(has(decoded, b"{\"__proto__\":{\"x\":1}"));
+        assert!(has(decoded, b"\"resolved_model\""));
+        let stray_quote = br#"x" {"\u005f_proto__":1}"#;
+        assert!(has(json_unescape(stray_quote, &b), b"\"__proto__\""));
+        assert_eq!(
+            json_unescape(br#"{"constr\u0075ctor":{"prototype":{}}}"#, &b),
+            br#"{"constructor":{"prototype":{}}}"#
+        );
+        assert_eq!(json_unescape(b"tail\\", &b), b"tail\\");
+    }
+
+    #[test]
+    fn json_unescape_keeps_literal_text_literal() {
+        let b = Bump::new();
+        let plain = br#"{"name":"constructor","kind":"prototype"}"#;
+        assert!(std::ptr::eq(json_unescape(plain, &b), &plain[..]));
+        let escaped_backslash = br#"{"doc":"write \\u005f_proto__ to escape","q":"a\"b"}"#;
+        assert_eq!(json_unescape(escaped_backslash, &b), escaped_backslash);
+        assert_eq!(
+            json_unescape(br#"{"a":"x\u0022:{\u0022prototype\u0022"}"#, &b),
+            br#"{"a":"x\":{\"prototype\""}"#
         );
     }
 }

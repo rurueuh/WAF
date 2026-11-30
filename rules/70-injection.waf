@@ -67,7 +67,7 @@ rule "nosql-body" {
     severity critical
     msg "NoSQL operator injection in request body"
     tags ["nosql", "owasp-a03", "json"]
-    when nosql(body) or nosql(form_decode(body)) {
+    when nosql(body) or nosql(json_unescape(body)) or nosql(form_decode(body)) {
         block
         score 10
     }
@@ -103,7 +103,7 @@ rule "xxe" {
     severity critical
     msg "XML external entity or DOCTYPE declaration in request body"
     tags ["xxe", "owasp-a05"]
-    when lower(body) matches /<!entity|<!doctype[^>]*(\[|\bsystem\b|\bpublic\b)|<xi:include\b|xmlns:xi\s*=/ {
+    when lower(remove_nulls(body)) matches /<!entity|<!doctype[^>]*(\[|\bsystem\b|\bpublic\b)|<xi:include\b|xmlns:xi\s*=/ {
         block
         score 10
     }
@@ -174,7 +174,7 @@ rule "prototype-pollution-body" {
     severity critical
     msg "JavaScript prototype pollution key in request body (React Server Components / Next.js Server Action exploit chain)"
     tags ["prototype-pollution", "rce", "owasp-a03"]
-    when lower(body) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype|"\$\d+:constructor:constructor"/ or lower(url_decode(body)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ or lower(json_unescape(body)) matches /__proto__|"constructor"\s*:\s*\{\s*"prototype"\s*:/ {
+    when lower(body) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype|"\$\d+:constructor:constructor"/ or lower(url_decode(body)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ or lower(json_unescape(body)) matches /__proto__|"constructor"\s*:\s*\{\s*"prototype"\s*:|"\$\d+:constructor:constructor"/ {
         block
         score 10
     }
@@ -186,7 +186,7 @@ rule "rsc-flight-exploit" {
     severity critical
     msg "Forged React Server Components flight payload (React2Shell, CVE-2025-55182)"
     tags ["rce", "nextjs", "owasp-a08"]
-    when lower(body) contains "resolved_model" and (lower(body) contains "_response" or lower(body) contains "$@0" or header("next-action") != "") {
+    when (lower(body) contains "resolved_model" or lower(json_unescape(body)) contains "resolved_model") and (header("next-action") != "" or lower(body) contains "_response" or lower(body) contains "$@0" or lower(json_unescape(body)) contains "_response" or lower(json_unescape(body)) contains "$@0") {
         block
         score 10
     }
