@@ -1,4 +1,10 @@
-use waf_dsl::{compile_str, parse, DslError, MAX_NESTING, MAX_OPERANDS, MAX_REGEXES};
+use aho_corasick::AhoCorasickKind;
+use waf_core::bytes::Bytes;
+use waf_core::{Decision, EngineConfig, ExecutionContext, Program, RequestView};
+use waf_dsl::{
+    compile_str, parse, DslError, MAX_DFA_PATTERN_BYTES, MAX_NESTING, MAX_OPERANDS, MAX_PATTERNS,
+    MAX_PATTERN_SETS, MAX_PATTERN_SET_BYTES, MAX_REGEXES, MAX_SET_PATTERNS,
+};
 
 const WORKER_STACK: usize = 2 * 1024 * 1024;
 
@@ -125,4 +131,184 @@ fn regex_source_size_is_capped() {
         }
         other => panic!("expected a compile error, got {:?}", other.map(|_| ())),
     }
+}
+
+fn any_of_rule(id: usize, patterns: &[String]) -> String {
+    let list = patterns
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("rule \"s{id}\" {{ id {id} phase body when any_of(body, [{list}]) {{ block }} }}\n")
+}
+
+fn compile_message(src: &str) -> String {
+    match compile_str(src) {
+        Err(DslError::Compile { message, .. }) => message,
+        other => panic!("expected a compile error, got {:?}", other.map(|_| ())),
+    }
+}
+
+fn set_memory(src: &str) -> usize {
+    let prog = compile_str(src).expect("within limits");
+    prog.sets.iter().map(|s| s.memory_usage()).sum()
+}
+
+fn body_blocks(prog: &Program, body: &[u8]) -> bool {
+    let req = RequestView::builder()
+        .method(Bytes::from_static(b"POST"))
+        .target(Bytes::from_static(b"/"))
+        .body(Bytes::from(body.to_vec()))
+        .build();
+    prog.evaluate(&ExecutionContext::new(req, EngineConfig::default()))
+        .decision
+        == Decision::Block
+}
+
+#[test]
+fn oversized_pattern_set_from_untrusted_rule_text_is_refused() {
+    let mut patterns: Vec<String> = (0..100)
+        .map(|i| format!("{i:03}{}", "a".repeat(10_000)))
+        .collect();
+    patterns.push((0..=255u8).map(|b| format!("\\x{b:02x}")).collect());
+    let message = compile_message(&any_of_rule(1, &patterns));
+    assert!(message.contains("any_of patterns exceed"), "{message}");
+}
+
+#[test]
+fn pattern_set_count_is_capped() {
+    let many: String = (0..=MAX_PATTERN_SETS)
+        .map(|i| any_of_rule(i + 1, &[format!("needle{i}")]))
+        .collect();
+    let message = compile_message(&many);
+    assert!(message.contains("any_of pattern sets"), "{message}");
+}
+
+#[test]
+fn patterns_per_set_are_capped() {
+    let patterns: Vec<String> = (0..=MAX_SET_PATTERNS).map(|i| format!("p{i}")).collect();
+    let message = compile_message(&any_of_rule(1, &patterns));
+    assert!(message.contains("patterns in one any_of set"), "{message}");
+}
+
+#[test]
+fn pattern_bytes_are_capped_across_sets() {
+    let big = "b".repeat(MAX_PATTERN_SET_BYTES / 4);
+    let many: String = (0..5)
+        .map(|i| any_of_rule(i + 1, &[format!("{big}{i}")]))
+        .collect();
+    let message = compile_message(&many);
+    assert!(message.contains("bytes in total"), "{message}");
+}
+
+#[test]
+fn largest_allowed_pattern_sets_stay_small_in_memory() {
+    const BUDGET: usize = 16 * 1024 * 1024;
+    let every_byte: String = (0..=255u8).map(|b| format!("\\x{b:02x}")).collect();
+    let mut dense: Vec<String> = (0..100)
+        .map(|i| format!("{i:03}{}", "a".repeat(600)))
+        .collect();
+    dense.push(every_byte);
+    let one_set = set_memory(&any_of_rule(1, &dense));
+    assert!(one_set < BUDGET, "{one_set} bytes");
+
+    let single_bytes: Vec<String> = (0..=255u8).map(|b| format!("\\x{b:02x}z")).collect();
+    let spread: String = (0..MAX_PATTERNS / single_bytes.len())
+        .map(|i| any_of_rule(i + 1, &single_bytes))
+        .collect();
+    let many_sets = set_memory(&spread);
+    assert!(many_sets < BUDGET, "{many_sets} bytes");
+}
+
+#[test]
+fn ordinary_any_of_rules_compile_and_match() {
+    let src = any_of_rule(
+        1,
+        &[
+            "sqlmap".to_string(),
+            "nikto".to_string(),
+            "nik".to_string(),
+            "\\xc0\\xae".to_string(),
+            "Havij".to_string(),
+        ],
+    );
+    let prog = compile_str(&src).expect("compile");
+    for hit in [
+        &b"sqlmap/1.7"[..],
+        b"xx nikto xx",
+        b"a nik",
+        b"\xc0\xae",
+        b"prefix Havij",
+        b"sqlmasqlmap",
+    ] {
+        assert!(body_blocks(&prog, hit), "{}", String::from_utf8_lossy(hit));
+    }
+    for miss in [
+        &b""[..],
+        b"Mozilla/5.0",
+        b"SQLMAP",
+        b"havij",
+        b"ni kto",
+        b"\xc0",
+    ] {
+        assert!(
+            !body_blocks(&prog, miss),
+            "{}",
+            String::from_utf8_lossy(miss)
+        );
+    }
+}
+
+#[test]
+fn pattern_set_limits_leave_room_for_the_shipped_rules() {
+    let prog = compile_str(include_str!("../../../examples/owasp-core.waf")).expect("compile");
+    assert!(prog.sets.len() * 8 <= MAX_PATTERN_SETS);
+    let wide: Vec<String> = (0..MAX_SET_PATTERNS / 2)
+        .map(|i| format!("scanner-{i}"))
+        .collect();
+    let many: String = (0..MAX_PATTERN_SETS / 2)
+        .map(|i| any_of_rule(i + 1, &[format!("agent-{i}"), "curl".to_string()]))
+        .chain(std::iter::once(any_of_rule(900, &wide)))
+        .collect();
+    compile_str(&many).expect("within limits");
+}
+
+#[test]
+fn total_pattern_count_is_capped() {
+    let patterns: Vec<String> = (0..MAX_SET_PATTERNS).map(|i| format!("p{i}")).collect();
+    let many: String = (0..=MAX_PATTERNS / MAX_SET_PATTERNS)
+        .map(|i| any_of_rule(i + 1, &patterns))
+        .collect();
+    let message = compile_message(&many);
+    assert!(message.contains("any_of patterns in total"), "{message}");
+}
+
+#[test]
+fn only_a_small_budget_of_pattern_bytes_gets_the_dense_automaton() {
+    let shipped = compile_str(include_str!("../../../examples/owasp-core.waf")).expect("compile");
+    assert!(shipped
+        .sets
+        .iter()
+        .all(|s| s.kind() == AhoCorasickKind::DFA));
+
+    let every_byte: String = (0..=255u8).map(|b| format!("\\x{b:02x}")).collect();
+    let quarter = MAX_DFA_PATTERN_BYTES / 4;
+    let wide: Vec<String> = (0..4)
+        .map(|i| format!("{i}{}", every_byte.repeat(quarter / 256)))
+        .collect();
+    let src: String = (0..8).map(|i| any_of_rule(i + 1, &wide)).collect();
+    let prog = compile_str(&src).expect("within limits");
+    let dense = prog
+        .sets
+        .iter()
+        .filter(|s| s.kind() == AhoCorasickKind::DFA)
+        .count();
+    assert_eq!(dense, 0);
+    let memory: usize = prog.sets.iter().map(|s| s.memory_usage()).sum();
+    assert!(memory < 16 * 1024 * 1024, "{memory} bytes");
+
+    let fits: Vec<String> = (0..3).map(|i| format!("{i}{every_byte}")).collect();
+    let prog = compile_str(&any_of_rule(1, &fits)).expect("within limits");
+    assert_eq!(prog.sets[0].kind(), AhoCorasickKind::DFA);
+    assert!(prog.sets[0].memory_usage() < 2 * 1024 * 1024);
 }

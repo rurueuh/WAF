@@ -5,7 +5,10 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{Expr, Rule, RuleSet};
-pub use compiler::{compile, compile_filtered, compile_with, MAX_REGEXES, MAX_REGEX_SOURCE_BYTES};
+pub use compiler::{
+    compile, compile_filtered, compile_with, MAX_DFA_PATTERN_BYTES, MAX_PATTERNS, MAX_PATTERN_SETS,
+    MAX_PATTERN_SET_BYTES, MAX_REGEXES, MAX_REGEX_SOURCE_BYTES, MAX_SET_PATTERNS,
+};
 pub use error::DslError;
 pub use parser::{MAX_NESTING, MAX_OPERANDS};
 

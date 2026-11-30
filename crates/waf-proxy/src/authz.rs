@@ -684,6 +684,79 @@ mod tests {
     }
 
     #[test]
+    fn query_after_a_raw_hash_is_inspected() {
+        let p = parts(&[
+            ("x-forwarded-method", "GET"),
+            (
+                "x-forwarded-uri",
+                "/search?x=1#&q=1'+UNION+SELECT+password+FROM+users--",
+            ),
+        ]);
+        let fwd = Forwarded::from_parts(&p);
+        let verdict = evaluate_head(&program(), EngineConfig::default(), &p, &fwd);
+        assert_eq!(verdict.decision, Decision::Block);
+        assert_eq!(verdict.hits[0].rule_id, 942100);
+
+        let benign = parts(&[
+            ("x-forwarded-method", "GET"),
+            ("x-forwarded-uri", "/docs/guide?page=2&lang=fr#section-3"),
+        ]);
+        let fwd = Forwarded::from_parts(&benign);
+        let verdict = evaluate_head(&program(), EngineConfig::default(), &benign, &fwd);
+        assert_eq!(verdict.decision, Decision::Allow);
+        assert!(verdict.hits.is_empty());
+    }
+
+    #[test]
+    fn tool_endpoints_refuse_oversized_pattern_sets() {
+        let engine = AuthzEngine::new(
+            program(),
+            RULES.to_owned(),
+            EngineConfig::default(),
+            Vec::new(),
+            None,
+        );
+        let patterns = (0..100)
+            .map(|i| format!("\"{i:03}{}\"", "a".repeat(10_000)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hostile = format!(
+            "rule \"big\" {{ id 990001 phase body when any_of(body, [{patterns}]) {{ block }} }}"
+        );
+        assert!(hostile.len() <= TOOL_BODY_LIMIT);
+        match engine.compile_combined(&hostile) {
+            Err(DslError::Compile { message, .. }) => {
+                assert!(message.contains("any_of patterns exceed"), "{message}")
+            }
+            other => panic!("expected a compile error, got {:?}", other.map(|_| ())),
+        }
+        let ordinary = "rule \"agents\" { id 990002 phase headers when any_of(lower(user_agent), [\"sqlmap\", \"nikto\"]) { block } }";
+        assert!(engine.compile_combined(ordinary).is_ok());
+    }
+
+    #[test]
+    fn forwarded_host_variants_do_not_grow_the_metrics() {
+        let engine = AuthzEngine::new(
+            program(),
+            RULES.to_owned(),
+            EngineConfig::default(),
+            Vec::new(),
+            None,
+        );
+        for i in 0..2_000 {
+            let host = format!("app.example:{i}{}", "7".repeat(2_000));
+            engine.metrics().record_request(&host, "enforce", "allow");
+            engine
+                .metrics()
+                .record_request("App.Example:443", "enforce", "allow");
+        }
+        let text = engine.metrics().render();
+        assert!(text.contains("host=\"app.example\",mode=\"enforce\",decision=\"allow\"} 2000"));
+        assert!(text.contains("host=\"other\",mode=\"enforce\",decision=\"allow\"} 2000"));
+        assert!(text.len() < 1024);
+    }
+
+    #[test]
     fn blocks_in_uri_phase_without_body() {
         let p = parts(&[
             ("x-forwarded-method", "GET"),

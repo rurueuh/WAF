@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use memchr::{memchr, memchr2};
+use memchr::memchr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpVersion {
@@ -315,17 +315,8 @@ impl RequestBuilder {
 }
 
 fn split_target(uri: &Bytes) -> (Bytes, Bytes) {
-    match memchr2(b'?', b'#', uri) {
-        Some(pos) if uri[pos] == b'?' => {
-            let path = uri.slice(0..pos);
-            let after = uri.slice(pos + 1..);
-            let query = match memchr(b'#', &after) {
-                Some(h) => after.slice(0..h),
-                None => after,
-            };
-            (path, query)
-        }
-        Some(pos) => (uri.slice(0..pos), Bytes::new()),
+    match memchr(b'?', uri) {
+        Some(pos) => (uri.slice(0..pos), uri.slice(pos + 1..)),
         None => (uri.clone(), Bytes::new()),
     }
 }
@@ -362,6 +353,46 @@ fn trim(mut s: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_does_not_end_the_query() {
+        let req = RequestView::builder()
+            .target(Bytes::from_static(b"/search?x=1#&q=1'+UNION+SELECT+1--"))
+            .build();
+        assert_eq!(req.path(), b"/search");
+        assert_eq!(req.query(), b"x=1#&q=1'+UNION+SELECT+1--");
+        assert_eq!(req.query_param(b"q"), Some(&b"1'+UNION+SELECT+1--"[..]));
+    }
+
+    #[test]
+    fn hash_in_the_path_stays_in_the_path() {
+        let req = RequestView::builder()
+            .target(Bytes::from_static(b"/a#/../etc/passwd?id=2#x"))
+            .build();
+        assert_eq!(req.path(), b"/a#/../etc/passwd");
+        assert_eq!(req.query(), b"id=2#x");
+        let bare = RequestView::builder()
+            .target(Bytes::from_static(b"/docs#section"))
+            .build();
+        assert_eq!(bare.path(), b"/docs#section");
+        assert!(bare.query().is_empty());
+    }
+
+    #[test]
+    fn ordinary_targets_split_at_the_first_question_mark() {
+        let req = RequestView::builder()
+            .target(Bytes::from_static(b"/a/b?b=c&d=e?f"))
+            .build();
+        assert_eq!(req.path(), b"/a/b");
+        assert_eq!(req.query(), b"b=c&d=e?f");
+        assert_eq!(req.query_param(b"b"), Some(&b"c"[..]));
+        let plain = RequestView::builder()
+            .target(Bytes::from_static(b"/index.html"))
+            .build();
+        assert_eq!(plain.path(), b"/index.html");
+        assert!(plain.query().is_empty());
+        assert_eq!(plain.uri(), b"/index.html");
+    }
 
     #[test]
     fn cookie_lookup_reads_every_cookie_header() {

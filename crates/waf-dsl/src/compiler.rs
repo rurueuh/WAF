@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::error::DslError;
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use bytes::Bytes;
 use waf_core::{Action, Const, Detector, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
 
@@ -27,6 +27,8 @@ pub fn compile_filtered(
         max_depth: 0,
         detector_threshold,
         regex_bytes: 0,
+        set_patterns: 0,
+        set_bytes: 0,
         cur_rule: String::new(),
     };
 
@@ -127,11 +129,18 @@ struct Compiler {
     max_depth: i32,
     detector_threshold: i64,
     regex_bytes: usize,
+    set_patterns: usize,
+    set_bytes: usize,
     cur_rule: String,
 }
 
 pub const MAX_REGEXES: usize = 64;
 pub const MAX_REGEX_SOURCE_BYTES: usize = 64 * 1024;
+pub const MAX_PATTERN_SETS: usize = 64;
+pub const MAX_SET_PATTERNS: usize = 256;
+pub const MAX_PATTERNS: usize = 2048;
+pub const MAX_PATTERN_SET_BYTES: usize = 64 * 1024;
+pub const MAX_DFA_PATTERN_BYTES: usize = 1024;
 
 impl Compiler {
     fn emit(&mut self, inst: Inst) -> usize {
@@ -199,8 +208,41 @@ impl Compiler {
         Ok(idx)
     }
 
+    fn limit(&self, message: String) -> DslError {
+        DslError::Compile {
+            rule: self.cur_rule.clone(),
+            message,
+        }
+    }
+
     fn intern_set(&mut self, patterns: &[Vec<u8>]) -> Result<u32, DslError> {
-        let ac = AhoCorasick::new(patterns).map_err(|e| DslError::PatternSet(e.to_string()))?;
+        if self.sets.len() >= MAX_PATTERN_SETS {
+            return Err(self.limit(format!("more than {MAX_PATTERN_SETS} any_of pattern sets")));
+        }
+        if patterns.len() > MAX_SET_PATTERNS {
+            return Err(self.limit(format!(
+                "more than {MAX_SET_PATTERNS} patterns in one any_of set"
+            )));
+        }
+        self.set_patterns += patterns.len();
+        if self.set_patterns > MAX_PATTERNS {
+            return Err(self.limit(format!("more than {MAX_PATTERNS} any_of patterns in total")));
+        }
+        self.set_bytes += patterns.iter().map(Vec::len).sum::<usize>();
+        if self.set_bytes > MAX_PATTERN_SET_BYTES {
+            return Err(self.limit(format!(
+                "any_of patterns exceed {MAX_PATTERN_SET_BYTES} bytes in total"
+            )));
+        }
+        let kind = if self.set_bytes <= MAX_DFA_PATTERN_BYTES {
+            AhoCorasickKind::DFA
+        } else {
+            AhoCorasickKind::ContiguousNFA
+        };
+        let ac = AhoCorasickBuilder::new()
+            .kind(Some(kind))
+            .build(patterns)
+            .map_err(|e| DslError::PatternSet(e.to_string()))?;
         let idx = self.sets.len() as u32;
         self.sets.push(ac);
         Ok(idx)
