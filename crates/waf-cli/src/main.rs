@@ -37,6 +37,8 @@ struct CheckArgs {
     dump: bool,
     #[arg(long, value_delimiter = ',')]
     disable: Vec<u32>,
+    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
+    exceptions: Vec<waf_dsl::PathException>,
 }
 
 #[derive(Parser)]
@@ -59,6 +61,8 @@ struct ScanArgs {
     anomaly: Option<i32>,
     #[arg(long, value_delimiter = ',')]
     disable: Vec<u32>,
+    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
+    exceptions: Vec<waf_dsl::PathException>,
 }
 
 #[derive(Parser)]
@@ -79,6 +83,8 @@ struct ServeArgs {
     max_body: Option<usize>,
     #[arg(long, value_delimiter = ',')]
     disable: Vec<u32>,
+    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
+    exceptions: Vec<waf_dsl::PathException>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
     #[arg(long)]
@@ -101,6 +107,8 @@ struct AuthzArgs {
     max_body: Option<usize>,
     #[arg(long, value_delimiter = ',')]
     disable: Vec<u32>,
+    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
+    exceptions: Vec<waf_dsl::PathException>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
     #[arg(long)]
@@ -151,14 +159,24 @@ fn append_source(path: &Path, combined: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn compile(source: &str, threshold: Option<u8>, disabled: &[u32]) -> Result<Program> {
+fn compile(
+    source: &str,
+    threshold: Option<u8>,
+    disabled: &[u32],
+    exceptions: &[waf_dsl::PathException],
+) -> Result<Program> {
     let threshold = threshold.unwrap_or(waf_core::waf_parsers::DEFAULT_THRESHOLD) as i64;
-    waf_dsl::compile_str_filtered(source, threshold, disabled).context("compiling ruleset")
+    waf_dsl::compile_str_with_exceptions(source, threshold, disabled, exceptions)
+        .context("compiling ruleset")
+}
+
+fn parse_exception(spec: &str) -> Result<waf_dsl::PathException, String> {
+    waf_dsl::PathException::parse(spec).map_err(|e| e.to_string())
 }
 
 fn cmd_check(args: CheckArgs) -> Result<()> {
     let source = load_source(&args.rules)?;
-    let program = compile(&source, None, &args.disable)?;
+    let program = compile(&source, None, &args.disable, &args.exceptions)?;
     println!(
         "ok: {} rules, {} instructions, {} constants, {} regexes, {} pattern-sets, max stack {}",
         program.rules.len(),
@@ -176,7 +194,7 @@ fn cmd_check(args: CheckArgs) -> Result<()> {
 
 fn cmd_scan(args: ScanArgs) -> Result<()> {
     let source = load_source(&args.rules)?;
-    let program = compile(&source, args.threshold, &args.disable)?;
+    let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
     let config = build_config(args.monitor, args.threshold, args.anomaly, None);
 
     let mut builder = RequestView::builder()
@@ -241,7 +259,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     init_tracing(args.log_format);
 
     let source = load_source(&args.rules)?;
-    let program = compile(&source, args.threshold, &args.disable)?;
+    let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
     let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
     let addr = args
         .listen
@@ -265,7 +283,7 @@ fn cmd_authz(args: AuthzArgs) -> Result<()> {
     init_tracing(args.log_format);
 
     let source = load_source(&args.rules)?;
-    let program = compile(&source, args.threshold, &args.disable)?;
+    let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
     let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
     let addr = args
         .listen
@@ -273,7 +291,8 @@ fn cmd_authz(args: AuthzArgs) -> Result<()> {
         .with_context(|| format!("invalid listen address '{}'", args.listen))?;
 
     let block_page = load_block_page(args.block_page.as_deref())?;
-    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable, block_page);
+    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable, block_page)
+        .with_exceptions(args.exceptions);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

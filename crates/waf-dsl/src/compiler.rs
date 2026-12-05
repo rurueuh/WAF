@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::error::DslError;
+use crate::exceptions::{apply_exceptions, PathException};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use bytes::Bytes;
 use waf_core::{Action, Const, Detector, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
@@ -16,6 +17,15 @@ pub fn compile_filtered(
     ruleset: &RuleSet,
     detector_threshold: i64,
     disabled: &[u32],
+) -> Result<Program, DslError> {
+    compile_with_exceptions(ruleset, detector_threshold, disabled, &[])
+}
+
+pub fn compile_with_exceptions(
+    ruleset: &RuleSet,
+    detector_threshold: i64,
+    disabled: &[u32],
+    exceptions: &[PathException],
 ) -> Result<Program, DslError> {
     let mut c = Compiler {
         code: Vec::new(),
@@ -37,6 +47,7 @@ pub fn compile_filtered(
         all_rules.extend(expand_inspect(block)?);
     }
     all_rules.retain(|r| !r.id.is_some_and(|id| disabled.contains(&id)));
+    apply_exceptions(&mut all_rules, exceptions);
     let mut seen = std::collections::HashSet::with_capacity(all_rules.len());
     for rule in &all_rules {
         if let Some(id) = rule.id {

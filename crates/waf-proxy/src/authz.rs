@@ -32,6 +32,7 @@ pub struct AuthzEngine {
     source: Arc<str>,
     config: EngineConfig,
     disabled: Arc<[u32]>,
+    exceptions: Arc<[waf_dsl::PathException]>,
     metrics: Arc<Metrics>,
     block_page: Arc<str>,
 }
@@ -49,9 +50,15 @@ impl AuthzEngine {
             source: Arc::from(source),
             config,
             disabled: Arc::from(disabled),
+            exceptions: Arc::from(Vec::new()),
             metrics: Arc::new(Metrics::default()),
             block_page: Arc::from(block_page.unwrap_or_else(|| block::DEFAULT_PAGE.to_owned())),
         }
+    }
+
+    pub fn with_exceptions(mut self, exceptions: Vec<waf_dsl::PathException>) -> Self {
+        self.exceptions = Arc::from(exceptions);
+        self
     }
 
     pub fn program(&self) -> &Program {
@@ -72,7 +79,12 @@ impl AuthzEngine {
         src.push_str(&self.source);
         src.push('\n');
         src.push_str(custom);
-        waf_dsl::compile_str_filtered(&src, self.config.detector_threshold as i64, &self.disabled)
+        waf_dsl::compile_str_with_exceptions(
+            &src,
+            self.config.detector_threshold as i64,
+            &self.disabled,
+            &self.exceptions,
+        )
     }
 }
 

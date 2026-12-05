@@ -1,15 +1,18 @@
 pub mod ast;
 pub mod compiler;
 pub mod error;
+pub mod exceptions;
 pub mod lexer;
 pub mod parser;
 
 pub use ast::{Expr, Rule, RuleSet};
 pub use compiler::{
-    compile, compile_filtered, compile_with, MAX_DFA_PATTERN_BYTES, MAX_PATTERNS, MAX_PATTERN_SETS,
-    MAX_PATTERN_SET_BYTES, MAX_REGEXES, MAX_REGEX_SOURCE_BYTES, MAX_SET_PATTERNS,
+    compile, compile_filtered, compile_with, compile_with_exceptions, MAX_DFA_PATTERN_BYTES,
+    MAX_PATTERNS, MAX_PATTERN_SETS, MAX_PATTERN_SET_BYTES, MAX_REGEXES, MAX_REGEX_SOURCE_BYTES,
+    MAX_SET_PATTERNS,
 };
 pub use error::DslError;
+pub use exceptions::{ExceptionError, PathException, MAX_EXCEPTION_PATH};
 pub use parser::{MAX_NESTING, MAX_OPERANDS};
 
 pub fn parse(src: &str) -> Result<RuleSet, DslError> {
@@ -59,8 +62,17 @@ pub fn compile_str_filtered(
     detector_threshold: i64,
     disabled: &[u32],
 ) -> Result<waf_core::Program, DslError> {
+    compile_str_with_exceptions(src, detector_threshold, disabled, &[])
+}
+
+pub fn compile_str_with_exceptions(
+    src: &str,
+    detector_threshold: i64,
+    disabled: &[u32],
+    exceptions: &[PathException],
+) -> Result<waf_core::Program, DslError> {
     let ruleset = parse(src)?;
-    compile_filtered(&ruleset, detector_threshold, disabled)
+    compile_with_exceptions(&ruleset, detector_threshold, disabled, exceptions)
 }
 
 #[cfg(test)]
