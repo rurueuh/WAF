@@ -6,6 +6,10 @@ pub const MAX_EXCEPTION_PATH: usize = 256;
 
 const UNCLEAN_PATH_MARKERS: [&[u8]; 5] = [b"/.", b"%", b"\\", b"//", b";"];
 
+const NON_PRINTABLE_PATH: &str = r"(?-u)[^\x21-\x7e]";
+
+const REROUTING_HEADERS: [&str; 2] = ["x-original-url", "x-rewrite-url"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathException {
     pub rule: u32,
@@ -58,6 +62,17 @@ impl PathException {
         let unclean = UNCLEAN_PATH_MARKERS
             .iter()
             .map(|m| Expr::Contains(path_field(), literal(m)))
+            .chain(std::iter::once(Expr::Matches(
+                path_field(),
+                NON_PRINTABLE_PATH.to_owned(),
+            )))
+            .chain(REROUTING_HEADERS.iter().map(|h| {
+                Expr::Compare(
+                    Box::new(Expr::Len(Box::new(Expr::Header((*h).to_owned())))),
+                    CmpOp::Gt,
+                    Box::new(Expr::Int(0)),
+                )
+            }))
             .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
             .unwrap_or(Expr::Bool(false));
         Expr::And(Box::new(prefix), Box::new(Expr::Not(Box::new(unclean))))
@@ -171,6 +186,40 @@ mod tests {
         ] {
             assert_eq!(decide(&ex, path, "attack"), Decision::Block, "{path}");
         }
+    }
+
+    fn decide_with_header(exceptions: &[PathException], name: &'static str) -> Decision {
+        let program = crate::compile_str_with_exceptions(RULES, 50, &[], exceptions).unwrap();
+        let req = RequestView::builder()
+            .method(Bytes::from_static(b"GET"))
+            .target(Bytes::from_static(b"/api/upload?attack"))
+            .header(
+                Bytes::from_static(name.as_bytes()),
+                Bytes::from_static(b"/admin"),
+            )
+            .build();
+        program
+            .evaluate(&ExecutionContext::new(req, EngineConfig::default()))
+            .decision
+    }
+
+    #[test]
+    fn rerouting_headers_keep_the_rule() {
+        let ex = [PathException::new(900001, "/api/upload").unwrap()];
+        assert_eq!(decide_with_header(&ex, "X-Original-URL"), Decision::Block);
+        assert_eq!(decide_with_header(&ex, "x-rewrite-url"), Decision::Block);
+        assert_eq!(decide_with_header(&ex, "X-Request-Id"), Decision::Allow);
+    }
+
+    #[test]
+    fn non_printable_paths_keep_the_rule() {
+        let ex = [PathException::new(900001, "/api/upload").unwrap()];
+        assert_eq!(decide(&ex, "/api/upload/a\tb", "attack"), Decision::Block);
+        assert_eq!(
+            decide(&ex, "/api/upload/caf\u{e9}", "attack"),
+            Decision::Block
+        );
+        assert_eq!(decide(&ex, "/api/upload/plain", "attack"), Decision::Allow);
     }
 
     #[test]
