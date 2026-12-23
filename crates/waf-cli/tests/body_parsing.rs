@@ -2,13 +2,13 @@ use waf_core::bytes::Bytes;
 use waf_core::{Decision, EngineConfig, ExecutionContext, Program, RequestView, Verdict};
 
 const SHIPPED: &[&str] = &[
-    include_str!("../../../rules/10-protocol.waf"),
-    include_str!("../../../rules/20-sqli.waf"),
-    include_str!("../../../rules/30-xss.waf"),
-    include_str!("../../../rules/40-traversal.waf"),
-    include_str!("../../../rules/50-rce.waf"),
-    include_str!("../../../rules/60-reputation.waf"),
-    include_str!("../../../rules/70-injection.waf"),
+    include_str!("../../waf-rules/rules/10-protocol.waf"),
+    include_str!("../../waf-rules/rules/20-sqli.waf"),
+    include_str!("../../waf-rules/rules/30-xss.waf"),
+    include_str!("../../waf-rules/rules/40-traversal.waf"),
+    include_str!("../../waf-rules/rules/50-rce.waf"),
+    include_str!("../../waf-rules/rules/60-reputation.waf"),
+    include_str!("../../waf-rules/rules/70-injection.waf"),
 ];
 
 fn program() -> Program {
