@@ -620,11 +620,12 @@ fn is_hard_danger_fn(w: &[u8]) -> bool {
             | b"json_arrayagg"
             | b"name_const"
             | b"uuid_to_bin"
+            | b"randomblob"
     )
 }
 
 fn is_hard_timing_fn(w: &[u8]) -> bool {
-    matches!(w, b"sleep" | b"benchmark" | b"pg_sleep")
+    matches!(w, b"sleep" | b"benchmark" | b"pg_sleep" | b"randomblob")
 }
 
 fn is_soft_danger_fn(w: &[u8]) -> bool {
@@ -642,6 +643,75 @@ fn is_soft_danger_fn(w: &[u8]) -> bool {
             | b"version"
             | b"database"
     )
+}
+
+fn timing_injection(input: &[u8], toks: &[Token]) -> bool {
+    let mut order_by = false;
+    let mut prev: Option<usize> = None;
+    let mut meaningful = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if matches!(
+            t.kind,
+            Tk::Comment | Tk::VersionedComment | Tk::LParen | Tk::RParen
+        ) {
+            continue;
+        }
+        if t.kind == Tk::DangerFn && token_is_hard_timing_fn(input, t) {
+            let leading = match prev {
+                None => call_is_cut_off(input, toks, i),
+                Some(p) => {
+                    meaningful == 1 && toks[p].kind == Tk::Logic && call_ends_condition(toks, i)
+                }
+            };
+            if order_by || leading {
+                return true;
+            }
+        }
+        if t.kind == Tk::Word && slice_eq_ic(input, t, b"by") {
+            order_by |= prev.is_some_and(|p| slice_eq_ic(input, &toks[p], b"order"));
+        }
+        prev = Some(i);
+        meaningful += 1;
+    }
+    false
+}
+
+fn call_end(toks: &[Token], idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(idx + 1) {
+        match t.kind {
+            Tk::LParen => depth += 1,
+            Tk::RParen if depth <= 1 => return Some(i + 1),
+            Tk::RParen => depth -= 1,
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn call_ends_condition(toks: &[Token], idx: usize) -> bool {
+    call_end(toks, idx).is_some_and(|end| {
+        toks.get(end).is_none_or(|t| {
+            matches!(
+                t.kind,
+                Tk::Comment | Tk::VersionedComment | Tk::Logic | Tk::Semi | Tk::RParen
+            )
+        })
+    })
+}
+
+fn call_is_cut_off(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    let Some(end) = call_end(toks, idx) else {
+        return false;
+    };
+    match &toks[end..] {
+        [c] if c.kind == Tk::Comment => !input[c.start as usize..c.end as usize]
+            .iter()
+            .any(u8::is_ascii_alphanumeric),
+        [.., s] if s.kind == Tk::Str => is_open_string(input, s) && s.end - s.start == 1,
+        _ => false,
+    }
 }
 
 fn select_with_timing_call(input: &[u8], toks: &[Token]) -> bool {
@@ -786,6 +856,10 @@ fn score(
         confidence += 55;
         signature = "sqli/comment-terminator";
     }
+    if mask & signals::TIMING != 0 && timing_injection(input, toks) {
+        confidence += 55;
+        signature = "sqli/time-based";
+    }
     if mask & signals::TAUTOLOGY != 0 && numeric_boolean_chain(input, toks) {
         confidence += 55;
         signature = "sqli/tautology";
@@ -881,9 +955,12 @@ fn hard_danger_call(input: &[u8], toks: &[Token], idx: usize) -> bool {
     if idx == 0 || !token_is_hard_danger_fn(input, &toks[idx]) {
         return false;
     }
-    let prev = toks[idx - 1];
+    let Some(p) = prev_meaningful(toks, idx) else {
+        return false;
+    };
+    let prev = toks[p];
     match prev.kind {
-        Tk::Logic | Tk::Op | Tk::Cmp => literal_operand_before(toks, idx - 1),
+        Tk::Logic | Tk::Op | Tk::Cmp => literal_operand_before(toks, p),
         Tk::Semi => true,
         Tk::Keyword => !slice_eq_ic(input, &prev, b"delay"),
         _ => false,
@@ -1021,6 +1098,13 @@ fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
     match first.kind {
         Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::LParen => return true,
         Tk::Op if input[first.start as usize..first.end as usize] == *b"*" => return true,
+        Tk::Keyword if is_literal_keyword(input, &first) => {
+            return toks
+                .get(idx + 1)
+                .is_none_or(|t| !matches!(t.kind, Tk::Word | Tk::Keyword | Tk::Logic))
+                || follows_with_keyword(input, toks, idx, b"from");
+        }
+        Tk::Word if is_empty_call(toks, idx) => return true,
         _ => {}
     }
     let column_head = matches!(first.kind, Tk::Word | Tk::Keyword | Tk::Union);
@@ -1094,6 +1178,11 @@ fn tautology_after(
     if !is_operand(tc.kind) {
         return structured.then_some(25);
     }
+    if wildcard_match_all(input, &tb, &tc)
+        && (broke_out || structured || literal_operand_before(toks, logic_idx))
+    {
+        return Some(55);
+    }
     if is_equality_cmp(input, &tb) && operands_always_equal(input, &ta, &tc) {
         if structured || next_meaningful(toks, c).is_none() {
             Some(55)
@@ -1103,6 +1192,18 @@ fn tautology_after(
     } else {
         structured.then_some(20)
     }
+}
+
+fn wildcard_match_all(input: &[u8], cmp: &Token, rhs: &Token) -> bool {
+    if rhs.kind != Tk::Str {
+        return false;
+    }
+    let body = literal_body(input, rhs);
+    if slice_eq_ic(input, cmp, b"like") {
+        return !body.is_empty() && body.iter().all(|b| matches!(b, b'%' | b'_'));
+    }
+    (slice_eq_ic(input, cmp, b"rlike") || slice_eq_ic(input, cmp, b"regexp"))
+        && matches!(body, b"." | b".*" | b"^" | b"$" | b"^.*" | b".*$" | b"^.*$")
 }
 
 fn truthy_operand_score(input: &[u8], ta: &Token, structured: bool) -> Option<u32> {
@@ -1190,6 +1291,30 @@ fn next_index(toks: &[Token], from: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+fn prev_meaningful(toks: &[Token], from: usize) -> Option<usize> {
+    toks[..from].iter().rposition(|t| {
+        !matches!(
+            t.kind,
+            Tk::Comment | Tk::VersionedComment | Tk::LParen | Tk::RParen
+        )
+    })
+}
+
+fn is_literal_keyword(input: &[u8], t: &Token) -> bool {
+    slice_eq_ic(input, t, b"null")
+        || slice_eq_ic(input, t, b"true")
+        || slice_eq_ic(input, t, b"false")
+}
+
+fn is_empty_call(toks: &[Token], idx: usize) -> bool {
+    match &toks[idx..] {
+        [name, open, close, ..] => {
+            open.kind == Tk::LParen && close.kind == Tk::RParen && open.start == name.end
+        }
+        _ => false,
+    }
 }
 
 fn next_meaningful(toks: &[Token], from: usize) -> Option<usize> {

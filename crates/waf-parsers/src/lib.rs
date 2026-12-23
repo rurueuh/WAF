@@ -682,4 +682,140 @@ mod tests {
         let out = decode::percent_decode(b"%2e%2e%2fetc", &bump);
         assert_eq!(out, b"../etc");
     }
+
+    fn assert_sqli(payloads: &[&str], expected: bool) {
+        for p in payloads {
+            let d = sqli::detect(p.as_bytes());
+            assert_eq!(d.is_match(DEFAULT_THRESHOLD), expected, "{p:?}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn sqli_comments_and_parens_do_not_hide_a_danger_call() {
+        assert_sqli(
+            &[
+                "1/**/OR/**/SLEEP(5)/**/--/**/",
+                "1/**/RLIKE/**/SLEEP(5)",
+                "1/**/AND/**/extractvalue(1,concat(0x7e,version()))/**/--/**/",
+                "1/**/AND/**/UUID_TO_BIN(version())",
+                "1/**/AND/**/GTID_SUBSET(CONCAT(0x7e,(SELECT/**/version()),0x7e),1337)",
+                "1/*x*/OR/*y*/pg_sleep(5)",
+                "1 AND (SLEEP(5))",
+                "1;/**/SLEEP(5)",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn sqli_timing_call_in_sql_position() {
+        assert_sqli(
+            &[
+                "SLEEP(5)#",
+                "SLEEP(5)--",
+                "SLEEP(5)-- -",
+                "or SLEEP(5)",
+                "AnD SLEEP(5)",
+                "&&SLEEP(5)",
+                "||pg_sleep(5)--",
+                "ORDER BY SLEEP(5)",
+                "ORDER BY 1,SLEEP(5),BENCHMARK(1000000,MD5('A'))",
+                "benchmark(50000000,MD5(1))#",
+                "SLEEP(5)=\"",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn sqli_union_select_literal_and_empty_call() {
+        assert_sqli(
+            &[
+                "0 UNION ALL SELECT NULL-- ",
+                "0 UNION ALL SELECT NULL,NULL,NULL-- ",
+                "0 UNION ALL SELECT USER()-- ",
+                "-1 UNION SELECT TRUE-- ",
+                "0 UNION SELECT NULL FROM users",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn sqli_wildcard_only_pattern_is_a_tautology() {
+        assert_sqli(
+            &[
+                "' or username like '%",
+                "' or uid like '%",
+                "admin' or user like '%'-- ",
+                "' or x like '_%",
+                "' or x rlike '.*",
+                "0 or username like '%'",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn sqli_new_shapes_keep_ordinary_text() {
+        assert_sqli(
+            &[
+                "await sleep(1000) in javascript",
+                "time.sleep(5)  # wait for the server",
+                "sleep(5) # wait five seconds",
+                "sleep(5) -- wait five seconds",
+                "- sleep(5)",
+                "and sleep(8) hours a night",
+                "if (x) sleep(5)",
+                "foo(sleep(1))",
+                "setTimeout(() => sleep(200))",
+                "please sleep(8) hours",
+                "/* comment */ sleep(5)",
+                "retry(sleep(1))",
+                "print(sleep(1000))",
+                "in order to sleep(8) hours",
+                "search results like '%discount%' today",
+                "products like '%sale%'",
+                "the value is null in this record",
+                "select true or false in the dropdown",
+                "credit union select committee(s) meeting",
+                "the trade union select true leaders",
+                "order by phone or online",
+                "it's cold or rainy like 'winter'",
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn strip_comments_drops_the_version_number() {
+        let bump = Bump::new();
+        for (input, want) in [
+            ("/*!50000UNION*/", "UNION"),
+            ("/*!080036UNION*/", "UNION"),
+            ("/*M!100100UNION*/", "UNION"),
+            ("/*!1+1*/", "1+1"),
+            ("/*!UNION*/", "UNION"),
+            ("a/*x*/b", "a b"),
+        ] {
+            let out = decode::strip_comments(input.as_bytes(), &bump);
+            assert_eq!(out, want.as_bytes(), "{input}");
+        }
+        let out = decode::strip_comments(
+            b"1 /*!50000UNION*/ /*!50000SELECT*/ username,password FROM users",
+            &bump,
+        );
+        assert!(sqli::detect(out).is_match(DEFAULT_THRESHOLD));
+    }
+
+    #[test]
+    fn traversal_target_survives_padding() {
+        let pad = "x".repeat(4000);
+        for p in [
+            format!("/etc/passwd&pad={pad}"),
+            format!("{pad}/etc/passwd"),
+        ] {
+            assert!(traversal::detect(p.as_bytes()).is_match(DEFAULT_THRESHOLD));
+        }
+    }
 }

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -28,10 +28,10 @@ smallvec = { version = "1.13", features = ["union", "const_generics"] }
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 
-waf-core = { path = "crates/waf-core", version = "0.2.2" }
-waf-dsl = { path = "crates/waf-dsl", version = "0.2.2" }
-waf-parsers = { path = "crates/waf-parsers", version = "0.2.2" }
-waf-rules = { path = "crates/waf-rules", version = "0.2.2" }
+waf-core = { path = "crates/waf-core", version = "0.2.3" }
+waf-dsl = { path = "crates/waf-dsl", version = "0.2.3" }
+waf-parsers = { path = "crates/waf-parsers", version = "0.2.3" }
+waf-rules = { path = "crates/waf-rules", version = "0.2.3" }
 
 [profile.release]
 opt-level = 3

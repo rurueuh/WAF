@@ -65,6 +65,7 @@ impl Verdict {
 struct Stack<'a> {
     data: [Value<'a>; STACK_LIMIT],
     top: usize,
+    overflowed: bool,
 }
 
 impl<'a> Stack<'a> {
@@ -73,6 +74,7 @@ impl<'a> Stack<'a> {
         Stack {
             data: [Value::Bool(false); STACK_LIMIT],
             top: 0,
+            overflowed: false,
         }
     }
 
@@ -81,6 +83,8 @@ impl<'a> Stack<'a> {
         if self.top < STACK_LIMIT {
             self.data[self.top] = v;
             self.top += 1;
+        } else {
+            self.overflowed = true;
         }
     }
 
@@ -290,21 +294,25 @@ impl Program {
                     self.apply_action(r, Action::Block, verdict);
                     if enforce {
                         verdict.escalate(Decision::Block);
-                        return;
+                        break;
                     }
                 }
                 Inst::Drop(r) => {
                     self.apply_action(r, Action::Drop, verdict);
                     if enforce {
                         verdict.escalate(Decision::Drop);
-                        return;
+                        break;
                     }
                 }
                 Inst::Log(r) => self.apply_action(r, Action::Log, verdict),
                 Inst::Score(r) => self.apply_action(r, Action::Score, verdict),
-                Inst::Halt => return,
+                Inst::Halt => break,
             }
             pc += 1;
+        }
+
+        if stack.overflowed {
+            verdict.escalate(Decision::Block);
         }
     }
 
@@ -339,4 +347,21 @@ fn any_pair<'a, 'b>(
     mut f: impl FnMut(Value<'a>, Value<'b>) -> bool,
 ) -> bool {
     any_item(a, |x| any_item(b, |y| f(x, y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_overflow_is_recorded() {
+        let mut stack = Stack::new();
+        for _ in 0..STACK_LIMIT {
+            stack.push(Value::Bool(true));
+        }
+        assert!(!stack.overflowed);
+        stack.push(Value::Bool(true));
+        assert!(stack.overflowed);
+        assert_eq!(stack.top, STACK_LIMIT);
+    }
 }

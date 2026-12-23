@@ -280,9 +280,19 @@ pub fn strip_comments<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     let mut i = 0;
     while i < n {
         if i + 1 < n && input[i] == b'/' && input[i + 1] == b'*' {
-            let versioned = i + 2 < n && input[i + 2] == b'!';
-            if versioned {
-                i += 3;
+            let opener = if input[i..].starts_with(b"/*!") {
+                3
+            } else if input[i..].starts_with(b"/*M!") {
+                4
+            } else {
+                0
+            };
+            if opener > 0 {
+                i += opener;
+                let digits = input[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if (5..=6).contains(&digits) {
+                    i += digits;
+                }
                 while i < n && !(input[i] == b'*' && i + 1 < n && input[i + 1] == b'/') {
                     out.push(input[i]);
                     i += 1;
