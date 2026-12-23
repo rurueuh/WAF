@@ -269,7 +269,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "waf-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "waf-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "bumpalo",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "waf-dsl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "bytes",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "waf-parsers"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bumpalo",
  "memchr",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "waf-rules"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "waf-dsl",
 ]
