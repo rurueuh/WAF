@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use waf_core::bytes::Bytes;
 use waf_core::{Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, RequestView};
@@ -8,7 +8,7 @@ use waf_core::{Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, R
 #[command(
     name = "waf",
     version,
-    about = "WAF engine: compiler, scanner, L7 proxy and forward-auth service"
+    about = "WAF engine: rule compiler and offline scanner"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -19,19 +19,11 @@ struct Cli {
 enum Command {
     Check(CheckArgs),
     Scan(ScanArgs),
-    Serve(ServeArgs),
-    Authz(AuthzArgs),
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum LogFormat {
-    Text,
-    Json,
 }
 
 #[derive(Parser)]
 struct CheckArgs {
-    #[arg(required = true, num_args = 1..)]
+    #[arg(help = "rule files or directories; the embedded rule set when none is given")]
     rules: Vec<PathBuf>,
     #[arg(long)]
     dump: bool,
@@ -43,7 +35,7 @@ struct CheckArgs {
 
 #[derive(Parser)]
 struct ScanArgs {
-    #[arg(required = true, num_args = 1..)]
+    #[arg(help = "rule files or directories; the embedded rule set when none is given")]
     rules: Vec<PathBuf>,
     #[arg(long, default_value = "GET")]
     method: String,
@@ -65,67 +57,18 @@ struct ScanArgs {
     exceptions: Vec<waf_dsl::PathException>,
 }
 
-#[derive(Parser)]
-struct ServeArgs {
-    #[arg(required = true, num_args = 1..)]
-    rules: Vec<PathBuf>,
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    listen: String,
-    #[arg(long)]
-    upstream: String,
-    #[arg(long)]
-    monitor: bool,
-    #[arg(long)]
-    threshold: Option<u8>,
-    #[arg(long)]
-    anomaly: Option<i32>,
-    #[arg(long)]
-    max_body: Option<usize>,
-    #[arg(long, value_delimiter = ',')]
-    disable: Vec<u32>,
-    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
-    exceptions: Vec<waf_dsl::PathException>,
-    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
-    log_format: LogFormat,
-    #[arg(long)]
-    block_page: Option<PathBuf>,
-}
-
-#[derive(Parser)]
-struct AuthzArgs {
-    #[arg(required = true, num_args = 1..)]
-    rules: Vec<PathBuf>,
-    #[arg(long, default_value = "0.0.0.0:8080")]
-    listen: String,
-    #[arg(long)]
-    monitor: bool,
-    #[arg(long)]
-    threshold: Option<u8>,
-    #[arg(long)]
-    anomaly: Option<i32>,
-    #[arg(long)]
-    max_body: Option<usize>,
-    #[arg(long, value_delimiter = ',')]
-    disable: Vec<u32>,
-    #[arg(long = "except", value_name = "RULE_ID=/path", value_parser = parse_exception)]
-    exceptions: Vec<waf_dsl::PathException>,
-    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
-    log_format: LogFormat,
-    #[arg(long)]
-    block_page: Option<PathBuf>,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Check(args) => cmd_check(args),
         Command::Scan(args) => cmd_scan(args),
-        Command::Serve(args) => cmd_serve(args),
-        Command::Authz(args) => cmd_authz(args),
     }
 }
 
 fn load_source(paths: &[PathBuf]) -> Result<String> {
+    if paths.is_empty() {
+        return Ok(waf_rules::source());
+    }
     let mut combined = String::new();
     for path in paths {
         append_source(path, &mut combined)?;
@@ -195,7 +138,7 @@ fn cmd_check(args: CheckArgs) -> Result<()> {
 fn cmd_scan(args: ScanArgs) -> Result<()> {
     let source = load_source(&args.rules)?;
     let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
-    let config = build_config(args.monitor, args.threshold, args.anomaly, None);
+    let config = build_config(args.monitor, args.threshold, args.anomaly);
 
     let mut builder = RequestView::builder()
         .method(Bytes::from(args.method.into_bytes()))
@@ -242,74 +185,7 @@ fn cmd_scan(args: ScanArgs) -> Result<()> {
     Ok(())
 }
 
-fn init_tracing(format: LogFormat) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    match format {
-        LogFormat::Text => tracing_subscriber::fmt().with_env_filter(filter).init(),
-        LogFormat::Json => tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_env_filter(filter)
-            .init(),
-    }
-}
-
-fn cmd_serve(args: ServeArgs) -> Result<()> {
-    init_tracing(args.log_format);
-
-    let source = load_source(&args.rules)?;
-    let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
-    let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
-    let addr = args
-        .listen
-        .parse()
-        .with_context(|| format!("invalid listen address '{}'", args.listen))?;
-
-    let block_page = load_block_page(args.block_page.as_deref())?;
-    let engine = waf_proxy::WafEngine::new(program, config, args.upstream, block_page);
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("building tokio runtime")?;
-    runtime
-        .block_on(waf_proxy::serve(addr, engine))
-        .context("serving")?;
-    Ok(())
-}
-
-fn cmd_authz(args: AuthzArgs) -> Result<()> {
-    init_tracing(args.log_format);
-
-    let source = load_source(&args.rules)?;
-    let program = compile(&source, args.threshold, &args.disable, &args.exceptions)?;
-    let config = build_config(args.monitor, args.threshold, args.anomaly, args.max_body);
-    let addr = args
-        .listen
-        .parse()
-        .with_context(|| format!("invalid listen address '{}'", args.listen))?;
-
-    let block_page = load_block_page(args.block_page.as_deref())?;
-    let engine = waf_proxy::AuthzEngine::new(program, source, config, args.disable, block_page)
-        .with_exceptions(args.exceptions);
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("building tokio runtime")?;
-    runtime
-        .block_on(waf_proxy::serve_authz(addr, engine))
-        .context("serving")?;
-    Ok(())
-}
-
-fn build_config(
-    monitor: bool,
-    threshold: Option<u8>,
-    anomaly: Option<i32>,
-    max_body: Option<usize>,
-) -> EngineConfig {
+fn build_config(monitor: bool, threshold: Option<u8>, anomaly: Option<i32>) -> EngineConfig {
     let mut config = EngineConfig::default();
     if monitor {
         config.mode = Mode::Monitor;
@@ -319,9 +195,6 @@ fn build_config(
     }
     if let Some(a) = anomaly {
         config.anomaly_block_threshold = a;
-    }
-    if let Some(m) = max_body {
-        config.max_body_inspect = m;
     }
     config
 }
@@ -345,16 +218,5 @@ fn dump(program: &Program) {
             rule.action,
             rule.score
         );
-    }
-}
-
-fn load_block_page(path: Option<&Path>) -> Result<Option<String>> {
-    match path {
-        Some(p) => {
-            let text = std::fs::read_to_string(p)
-                .with_context(|| format!("reading block page {}", p.display()))?;
-            Ok(Some(text))
-        }
-        None => Ok(None),
     }
 }
