@@ -258,8 +258,12 @@ impl Program {
             scratch.reset();
             let bump = scratch.bump();
             let mut value = self.load(self.code[operand.start], ctx, bump);
-            for at in operand.start + 1..operand.at {
-                let Inst::Transform(op) = self.code[at] else {
+            for (at, inst) in self.code[..operand.at]
+                .iter()
+                .enumerate()
+                .skip(operand.start + 1)
+            {
+                let &Inst::Transform(op) = inst else {
                     continue;
                 };
                 value = if operand.multipart == Some(at) {
