@@ -12,7 +12,7 @@ pub use compiler::{
     MAX_SET_PATTERNS,
 };
 pub use error::DslError;
-pub use exceptions::{ExceptionError, PathException, MAX_EXCEPTION_PATH};
+pub use exceptions::{ExceptionError, PathException, MAX_EXCEPTIONS, MAX_EXCEPTION_PATH};
 pub use parser::{MAX_NESTING, MAX_OPERANDS};
 
 pub fn parse(src: &str) -> Result<RuleSet, DslError> {

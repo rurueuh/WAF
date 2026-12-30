@@ -117,6 +117,15 @@ of the rule; write `score 0` if you do not want that.
 An exception is ignored when the path is written in a strange way (`..`, `%`, `\`, `//`, `;`) or when the
 request has an `X-Original-URL` or `X-Rewrite-URL` header, so it cannot be used to skip the rule elsewhere.
 
+The path starts with `/`, is not `/` alone, has at most 256 characters, and only visible ASCII characters without
+`?`, `#`, `%`, `\`, `;`, `//` or `/.`. A rule set can have 1000 exceptions.
+
+## Limits
+
+One rule set can have 64 different regular expressions (64 KiB in total) and 64 `any_of` lists (256 texts in a list,
+2048 texts and 64 KiB in total). The same expression used in several rules counts once. The rules of this repository
+are part of the count when you add yours to them. All path exceptions together use one expression.
+
 ## Test a rule
 
 ```sh

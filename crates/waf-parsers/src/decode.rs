@@ -1,3 +1,4 @@
+use crate::values::VALUE_SEP;
 use bumpalo::collections::Vec as BVec;
 use bumpalo::Bump;
 use memchr::{memchr, memchr2, memchr3};
@@ -26,8 +27,13 @@ fn decode_percent<'b>(input: &'b [u8], bump: &'b Bump, plus_as_space: bool) -> &
     if !has_pct && !has_plus {
         return input;
     }
+    let mut out = BVec::with_capacity_in(input.len(), bump);
+    decode_percent_into(input, &mut out, plus_as_space);
+    out.into_bump_slice()
+}
+
+fn decode_percent_into(input: &[u8], out: &mut BVec<'_, u8>, plus_as_space: bool) {
     let n = input.len();
-    let mut out = BVec::with_capacity_in(n, bump);
     let mut i = 0;
     while i < n {
         let c = input[i];
@@ -48,7 +54,7 @@ fn decode_percent<'b>(input: &'b [u8], bump: &'b Bump, plus_as_space: bool) -> &
                 ) {
                     let cp =
                         ((a as u32) << 12) | ((b1 as u32) << 8) | ((c1 as u32) << 4) | (d as u32);
-                    push_codepoint(&mut out, cp);
+                    push_codepoint(out, cp);
                     i += 6;
                     continue;
                 }
@@ -63,7 +69,22 @@ fn decode_percent<'b>(input: &'b [u8], bump: &'b Bump, plus_as_space: bool) -> &
             i += 1;
         }
     }
-    out.into_bump_slice()
+}
+
+fn push_form_value(out: &mut BVec<'_, u8>, value: &[u8]) {
+    if value.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(VALUE_SEP);
+    }
+    let start = out.len();
+    decode_percent_into(value, out, true);
+    for b in &mut out[start..] {
+        if *b == VALUE_SEP {
+            *b = b' ';
+        }
+    }
 }
 
 pub fn percent_decode<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
@@ -78,10 +99,8 @@ pub fn param_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
     let mut out = BVec::with_capacity_in(input.len(), bump);
     if crate::values::is_json(input) {
         let list = crate::values::json_keys_and_values(input, bump);
-        for value in list.split(|&b| b == crate::values::VALUE_SEP) {
-            if !value.is_empty() {
-                crate::values::push_value(&mut out, form_decode(value, bump));
-            }
+        for value in list.split(|&b| b == VALUE_SEP) {
+            push_form_value(&mut out, value);
         }
         return out.into_bump_slice();
     }
@@ -90,10 +109,7 @@ pub fn param_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
             Some(p) => &seg[p + 1..],
             None => seg,
         };
-        if value.is_empty() {
-            continue;
-        }
-        crate::values::push_value(&mut out, form_decode(value, bump));
+        push_form_value(&mut out, value);
     }
     out.into_bump_slice()
 }

@@ -29,16 +29,14 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     sorted[idx]
 }
 
-fn run(program: &Program, mut ctx: ExecutionContext, label: &str, iters: usize) {
+fn run(program: &Program, ctx: ExecutionContext, label: &str, iters: usize) {
     for _ in 0..2_000 {
-        ctx.reset_scratch();
         std::hint::black_box(program.evaluate(&ctx));
     }
 
     let mut samples = Vec::with_capacity(iters);
     let start = Instant::now();
     for _ in 0..iters {
-        ctx.reset_scratch();
         let t0 = Instant::now();
         let v = program.evaluate(&ctx);
         samples.push(t0.elapsed().as_nanos() as u64);

@@ -30,6 +30,12 @@ impl Scratch {
         self.bump.reset();
     }
 
+    pub fn reserve(&mut self, bytes: usize) {
+        if self.bump.allocated_bytes() < bytes {
+            self.bump = Bump::with_capacity(bytes);
+        }
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.bump.allocated_bytes()
     }

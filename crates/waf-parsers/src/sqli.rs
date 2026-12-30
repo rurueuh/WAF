@@ -95,6 +95,7 @@ pub fn detect(input: &[u8]) -> Detection {
     detect_masked(input, signals::ALL)
 }
 
+const MASKS_AT_ONCE: usize = 8;
 const WINDOW_OVERLAP: usize = 32;
 const VERSION_DIGITS_MIN: usize = 5;
 const VERSION_DIGITS_MAX: usize = 6;
@@ -214,8 +215,26 @@ fn versioned_opener(s: &[u8]) -> usize {
 }
 
 pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
+    let mut best = [Detection::NONE];
+    detect_into(input, &[mask], &mut best);
+    best[0]
+}
+
+pub fn detect_masks(input: &[u8], masks: &[u16], confidences: &mut [u8]) {
+    for (masks, confidences) in masks
+        .chunks(MASKS_AT_ONCE)
+        .zip(confidences.chunks_mut(MASKS_AT_ONCE))
+    {
+        let mut best = [Detection::NONE; MASKS_AT_ONCE];
+        detect_into(input, masks, &mut best[..masks.len()]);
+        for (confidence, found) in confidences.iter_mut().zip(&best) {
+            *confidence = found.confidence.max(*confidence);
+        }
+    }
+}
+
+fn detect_into(input: &[u8], masks: &[u16], best: &mut [Detection]) {
     let facts = Facts::scan(input);
-    let mut best = Detection::NONE;
     let mut ts = TokenStream {
         buf: [EMPTY; MAX_TOKENS],
         len: 0,
@@ -238,17 +257,13 @@ pub fn detect_masked(input: &[u8], mask: u16) -> Detection {
                     initial,
                     backslash_escapes,
                 };
-                let d = detect_chain(&mut ts, input, mode, facts.unbalanced, mask);
-                if d.confidence > best.confidence {
-                    best = d;
-                    if best.confidence == 100 {
-                        return best;
-                    }
+                detect_chain(&mut ts, input, mode, facts.unbalanced, masks, best);
+                if best.iter().all(|b| b.confidence == 100) {
+                    return;
                 }
             }
         }
     }
-    best
 }
 
 fn detect_chain(
@@ -256,9 +271,9 @@ fn detect_chain(
     input: &[u8],
     mode: Mode,
     unbalanced: bool,
-    mask: u16,
-) -> Detection {
-    let mut best = Detection::NONE;
+    masks: &[u16],
+    best: &mut [Detection],
+) {
     let mut offset = 0;
     loop {
         let lead = if offset == 0 { mode.initial } else { None };
@@ -270,10 +285,7 @@ fn detect_chain(
         } else {
             input.len()
         };
-        let d = score(input, ts, lead.is_some(), unbalanced, mask);
-        if d.confidence > best.confidence {
-            best = d;
-        }
+        score_masks(input, ts, lead.is_some(), unbalanced, masks, best);
         if offset > 0 && mode.initial.is_none() {
             let window = &input[..end];
             for quote in *b"'\"" {
@@ -281,10 +293,7 @@ fn detect_chain(
                     continue;
                 }
                 tokenize_into(ts, window, offset, Some(quote), mode);
-                let d = score(window, ts, true, unbalanced, mask);
-                if d.confidence > best.confidence {
-                    best = d;
-                }
+                score_masks(window, ts, true, unbalanced, masks, best);
             }
         }
         if !truncated {
@@ -295,13 +304,29 @@ fn detect_chain(
         }
         offset = resume;
     }
-    best
+}
+
+fn score_masks(
+    input: &[u8],
+    ts: &TokenStream,
+    broke_out: bool,
+    unbalanced: bool,
+    masks: &[u16],
+    best: &mut [Detection],
+) {
+    let shape = Shape::of(input, ts.kinds(), broke_out && unbalanced);
+    for (&mask, best) in masks.iter().zip(best) {
+        let found = score(input, ts, broke_out, unbalanced, mask, shape);
+        if found.confidence > best.confidence {
+            *best = found;
+        }
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn detect_all_passes(input: &[u8]) -> Detection {
     let unbalanced = Facts::scan(input).unbalanced;
-    let mut best = Detection::NONE;
+    let mut best = [Detection::NONE];
     let mut ts = TokenStream {
         buf: [EMPTY; MAX_TOKENS],
         len: 0,
@@ -316,14 +341,18 @@ pub(crate) fn detect_all_passes(input: &[u8]) -> Detection {
                     backslash_escapes,
                 };
                 tokenize_into(&mut ts, input, 0, initial, mode);
-                let d = score(input, &ts, initial.is_some(), unbalanced, signals::ALL);
-                if d.confidence > best.confidence {
-                    best = d;
-                }
+                score_masks(
+                    input,
+                    &ts,
+                    initial.is_some(),
+                    unbalanced,
+                    &[signals::ALL],
+                    &mut best,
+                );
             }
         }
     }
-    best
+    best[0]
 }
 
 fn tokenize_into(ts: &mut TokenStream, input: &[u8], from: usize, lead: Option<u8>, mode: Mode) {
@@ -751,12 +780,32 @@ fn token_is_hard_danger_fn(input: &[u8], t: &Token) -> bool {
     is_hard_danger_fn(&buf[..s.len()])
 }
 
+#[derive(Clone, Copy)]
+struct Shape {
+    stacked: bool,
+    structured: bool,
+}
+
+impl Shape {
+    fn of(input: &[u8], toks: &[Token], open_breakout: bool) -> Self {
+        let stacked = stacked_query(input, toks);
+        Self {
+            stacked,
+            structured: has_hard_sql_structure(input, toks, open_breakout, stacked),
+        }
+    }
+}
+
 fn score(
     input: &[u8],
     ts: &TokenStream,
     broke_out: bool,
     unbalanced: bool,
     mask: u16,
+    Shape {
+        stacked,
+        structured,
+    }: Shape,
 ) -> Detection {
     let toks = ts.kinds();
     if toks.is_empty() {
@@ -769,9 +818,6 @@ fn score(
     let mut has_from = false;
     let mut has_comment = false;
     let mut has_versioned = false;
-
-    let stacked = stacked_query(input, toks);
-    let structured = has_hard_sql_structure(input, toks, broke_out && unbalanced, stacked);
 
     for (idx, t) in toks.iter().enumerate() {
         match t.kind {
@@ -1407,6 +1453,28 @@ mod tests {
             "{label}: {} bytes took {elapsed:?}",
             input.len()
         );
+    }
+
+    #[test]
+    fn several_masks_at_once_equal_one_mask_at_a_time() {
+        let masks: Vec<u16> = (0..12)
+            .map(|bit| 1 << (bit % 9))
+            .chain([signals::ALL])
+            .collect();
+        for input in [
+            "name = 'a' and size in (1, 2)",
+            "select the best table from the shop; 1 = 1",
+            "it's (a) -- note",
+            "",
+        ] {
+            let mut together = vec![0; masks.len()];
+            detect_masks(input.as_bytes(), &masks, &mut together);
+            let alone: Vec<u8> = masks
+                .iter()
+                .map(|&m| detect_masked(input.as_bytes(), m).confidence)
+                .collect();
+            assert_eq!(together, alone, "{input}");
+        }
     }
 
     #[test]

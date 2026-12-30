@@ -1,8 +1,11 @@
 use aho_corasick::AhoCorasickKind;
 use waf_core::bytes::Bytes;
-use waf_core::{Decision, EngineConfig, ExecutionContext, Program, RequestView};
+use waf_core::{
+    Decision, EngineConfig, ExecutionContext, Mode, Phase, Program, RequestView, Verdict,
+};
 use waf_dsl::{
-    compile_str, parse, DslError, MAX_DFA_PATTERN_BYTES, MAX_NESTING, MAX_OPERANDS, MAX_PATTERNS,
+    compile_str, compile_str_with_exceptions, parse, DslError, PathException,
+    MAX_DFA_PATTERN_BYTES, MAX_EXCEPTIONS, MAX_NESTING, MAX_OPERANDS, MAX_PATTERNS,
     MAX_PATTERN_SETS, MAX_PATTERN_SET_BYTES, MAX_REGEXES, MAX_SET_PATTERNS,
 };
 
@@ -311,4 +314,112 @@ fn only_a_small_budget_of_pattern_bytes_gets_the_dense_automaton() {
     let prog = compile_str(&any_of_rule(1, &fits)).expect("within limits");
     assert_eq!(prog.sets[0].kind(), AhoCorasickKind::DFA);
     assert!(prog.sets[0].memory_usage() < 2 * 1024 * 1024);
+}
+
+fn exceptions(count: usize) -> Vec<PathException> {
+    (0..count)
+        .map(|i| PathException::new(1, &format!("/page{i}")).unwrap())
+        .collect()
+}
+
+fn decide_path(program: &Program, path: &str) -> Decision {
+    let request = RequestView::builder()
+        .target(Bytes::from(format!("{path}?q=marker")))
+        .build();
+    program
+        .evaluate(&ExecutionContext::new(request, EngineConfig::default()))
+        .decision
+}
+
+#[test]
+fn many_exceptions_compile_and_each_one_applies() {
+    for count in [1, 2, 43, 200, MAX_EXCEPTIONS] {
+        let list = exceptions(count);
+        let src = rule("query contains \"marker\"");
+        let program =
+            on_worker_stack(move || compile_str_with_exceptions(&src, 50, &[], &list)).unwrap();
+        assert_eq!(program.regexes.len(), 1);
+        for i in [0, count / 2, count - 1] {
+            assert_eq!(decide_path(&program, &format!("/page{i}")), Decision::Allow);
+            assert_eq!(
+                decide_path(&program, &format!("/page{i}/sub")),
+                Decision::Allow
+            );
+            assert_eq!(
+                decide_path(&program, &format!("/page{i}/%41")),
+                Decision::Block
+            );
+        }
+        assert_eq!(
+            decide_path(&program, &format!("/page{count}")),
+            Decision::Block
+        );
+    }
+}
+
+#[test]
+fn too_many_exceptions_are_refused() {
+    let list = exceptions(MAX_EXCEPTIONS + 1);
+    let err = compile_str_with_exceptions(&rule("true"), 50, &[], &list)
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        format!("1001 path exceptions, at most {MAX_EXCEPTIONS} are allowed")
+    );
+}
+
+#[test]
+fn a_repeated_expression_counts_once() {
+    let mut src = String::new();
+    for i in 0..MAX_REGEXES * 2 {
+        src += &format!("rule \"r{i}\" {{ id {i} when path matches \"^/same$\" {{ block }} }}\n");
+    }
+    assert_eq!(compile_str(&src).unwrap().regexes.len(), 1);
+}
+
+fn body_verdict(src: &str, body: String) -> Verdict {
+    let config = EngineConfig {
+        mode: Mode::Monitor,
+        ..EngineConfig::default()
+    };
+    let request = RequestView::builder().body(Bytes::from(body)).build();
+    compile_str(src)
+        .unwrap()
+        .execute(Phase::Body, &ExecutionContext::new(request, config))
+}
+
+#[test]
+fn every_boundary_of_a_large_body_is_inspected() {
+    let src = r#"
+        rule "contains" { id 1 when multipart_values(body) contains "last-marker" { block } }
+        rule "matches"  { id 2 when lower(multipart_values(body)) matches "^last-marker$" { block } }
+        rule "equals"   { id 3 when multipart_values(body) == "last-marker" { block } }
+        rule "length"   { id 4 when len(multipart_values(body)) > 200000 { block } }
+        rule "absent"   { id 5 when not multipart_values(body) contains "last-marker" { block } }
+        rule "nested"   { id 6 when multipart_values(multipart_values(body)) contains "last-marker" { block } }
+        rule "none"     { id 7 when multipart_values(body) contains "not there" { block } }
+    "#;
+    let part = |b: usize, value: &str| {
+        format!("--b{b}\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{value}\r\n")
+    };
+    for filler in [10, 60_000] {
+        let mut body = String::new();
+        for b in 0..5 {
+            body += &part(b, &"x ".repeat(filler));
+        }
+        body += &part(5, "last-marker");
+        body += "--b5--\r\n";
+        let hits: Vec<u32> = body_verdict(src, body)
+            .hits
+            .iter()
+            .map(|h| h.rule_id)
+            .collect();
+        let expected: &[u32] = if filler > 100 {
+            &[1, 2, 3, 4, 6]
+        } else {
+            &[1, 2, 3, 6]
+        };
+        assert_eq!(hits, expected);
+    }
 }

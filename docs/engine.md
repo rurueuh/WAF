@@ -26,10 +26,17 @@ The engine does not limit the size of the body. Your server has to do it.
 
 ## Speed
 
-The fields of a request are not copied. Decoded values go into a memory area that is freed after the request.
+The fields of a request are not copied. Decoded values go into a memory area that is reused for each part of a rule,
+so its size does not grow with the number of rules. `Program::scratch_limit` gives its largest size for a body: about
+5 times the body with the rules of this repository. Your own rules can change this number: it grows with the number of
+decoding functions around one field. A server should count this memory for each body that it checks at the same time.
+
+A body with many different multipart boundaries is read once for each group of boundaries, so it takes more time but
+not more memory.
 
 With the small rule file in `examples/`, a normal request takes about 2 microseconds, and the slowest 1% about 3. Large
-bodies take longer: several milliseconds for 128 KiB with all the rules. To measure on your machine:
+bodies take longer: about 0.05 to 0.15 seconds for 1 MB with all the rules. A server should not do this work on the
+threads that answer its connections. To measure on your machine:
 
 ```sh
 cargo run --release -p waf-dsl --example bench

@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::error::DslError;
-use crate::exceptions::{apply_exceptions, PathException};
+use crate::exceptions::{apply_exceptions, PathException, MAX_EXCEPTIONS};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use bytes::Bytes;
 use waf_core::{Action, Const, Detector, Inst, Phase, Program, RuleMeta, Severity, PHASE_COUNT};
@@ -42,6 +42,9 @@ pub fn compile_with_exceptions(
         cur_rule: String::new(),
     };
 
+    if exceptions.len() > MAX_EXCEPTIONS {
+        return Err(DslError::TooManyExceptions(exceptions.len()));
+    }
     let mut all_rules: Vec<Rule> = ruleset.rules.clone();
     for block in &ruleset.inspects {
         all_rules.extend(expand_inspect(block)?);
@@ -155,7 +158,7 @@ pub const MAX_DFA_PATTERN_BYTES: usize = 1024;
 
 impl Compiler {
     fn emit(&mut self, inst: Inst) -> usize {
-        self.cur_depth += stack_effect(inst);
+        self.cur_depth += inst.stack_effect();
         if self.cur_depth > self.max_depth {
             self.max_depth = self.cur_depth;
         }
@@ -191,6 +194,9 @@ impl Compiler {
     }
 
     fn intern_regex(&mut self, pattern: &str) -> Result<u32, DslError> {
+        if let Some(known) = self.regexes.iter().position(|re| re.as_str() == pattern) {
+            return Ok(known as u32);
+        }
         if self.regexes.len() >= MAX_REGEXES {
             return Err(DslError::Compile {
                 rule: self.cur_rule.clone(),
@@ -393,39 +399,6 @@ fn cmp_inst(op: CmpOp) -> Inst {
         CmpOp::Le => Inst::Le,
         CmpOp::Gt => Inst::Gt,
         CmpOp::Ge => Inst::Ge,
-    }
-}
-
-fn stack_effect(inst: Inst) -> i32 {
-    match inst {
-        Inst::PushConst(_)
-        | Inst::PushBool(_)
-        | Inst::LoadField(_)
-        | Inst::LoadHeader(_)
-        | Inst::LoadParam(_)
-        | Inst::LoadCookie(_) => 1,
-        Inst::Transform(_)
-        | Inst::Detect(_, _)
-        | Inst::Len
-        | Inst::Not
-        | Inst::Matches(_)
-        | Inst::MatchAny(_) => 0,
-        Inst::Contains
-        | Inst::StartsWith
-        | Inst::EndsWith
-        | Inst::Eq
-        | Inst::Ne
-        | Inst::Lt
-        | Inst::Le
-        | Inst::Gt
-        | Inst::Ge => -1,
-        Inst::JumpIfFalse(_) | Inst::JumpIfTrueOrPop(_) | Inst::JumpIfFalseOrPop(_) => -1,
-        Inst::Jump(_)
-        | Inst::Block(_)
-        | Inst::Drop(_)
-        | Inst::Log(_)
-        | Inst::Score(_)
-        | Inst::Halt => 0,
     }
 }
 

@@ -3,6 +3,7 @@ use std::fmt;
 use waf_core::FieldId;
 
 pub const MAX_EXCEPTION_PATH: usize = 256;
+pub const MAX_EXCEPTIONS: usize = 1000;
 
 const UNCLEAN_PATH_MARKERS: [&[u8]; 5] = [b"/.", b"%", b"\\", b"//", b";"];
 
@@ -47,9 +48,9 @@ impl PathException {
         Self::new(rule, path.trim())
     }
 
-    fn exempts(&self) -> Expr {
+    fn covers(&self) -> Expr {
         let p = self.path.as_bytes();
-        let prefix = if p.ends_with(b"/") {
+        if p.ends_with(b"/") {
             Expr::StartsWith(path_field(), literal(p))
         } else {
             let mut nested = p.to_vec();
@@ -58,25 +59,42 @@ impl PathException {
                 Box::new(Expr::Compare(path_field(), CmpOp::Eq, literal(p))),
                 Box::new(Expr::StartsWith(path_field(), literal(&nested))),
             )
-        };
-        let unclean = UNCLEAN_PATH_MARKERS
-            .iter()
-            .map(|m| Expr::Contains(path_field(), literal(m)))
-            .chain(std::iter::once(Expr::Matches(
-                path_field(),
-                NON_PRINTABLE_PATH.to_owned(),
-            )))
-            .chain(REROUTING_HEADERS.iter().map(|h| {
-                Expr::Compare(
-                    Box::new(Expr::Len(Box::new(Expr::Header((*h).to_owned())))),
-                    CmpOp::Gt,
-                    Box::new(Expr::Int(0)),
-                )
-            }))
-            .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
-            .unwrap_or(Expr::Bool(false));
-        Expr::And(Box::new(prefix), Box::new(Expr::Not(Box::new(unclean))))
+        }
     }
+}
+
+fn unclean_path() -> Expr {
+    let checks = UNCLEAN_PATH_MARKERS
+        .iter()
+        .map(|m| Expr::Contains(path_field(), literal(m)))
+        .chain(std::iter::once(Expr::Matches(
+            path_field(),
+            NON_PRINTABLE_PATH.to_owned(),
+        )))
+        .chain(REROUTING_HEADERS.iter().map(|h| {
+            Expr::Compare(
+                Box::new(Expr::Len(Box::new(Expr::Header((*h).to_owned())))),
+                CmpOp::Gt,
+                Box::new(Expr::Int(0)),
+            )
+        }))
+        .collect();
+    any_of_these(checks)
+}
+
+fn any_of_these(mut checks: Vec<Expr>) -> Expr {
+    while checks.len() > 1 {
+        let mut pairs = Vec::with_capacity(checks.len().div_ceil(2));
+        let mut rest = checks.into_iter();
+        while let Some(a) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(b) => Expr::Or(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        checks = pairs;
+    }
+    checks.pop().unwrap_or(Expr::Bool(false))
 }
 
 fn path_field() -> Box<Expr> {
@@ -119,15 +137,20 @@ pub fn apply_exceptions(rules: &mut [Rule], exceptions: &[PathException]) {
     }
     for rule in rules.iter_mut() {
         let Some(id) = rule.id else { continue };
-        let exempt = exceptions
+        let covered: Vec<Expr> = exceptions
             .iter()
             .filter(|e| e.rule == id)
-            .map(PathException::exempts)
-            .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)));
-        if let Some(exempt) = exempt {
-            let condition = std::mem::replace(&mut rule.condition, Expr::Bool(false));
-            rule.condition = Expr::And(Box::new(condition), Box::new(Expr::Not(Box::new(exempt))));
+            .map(PathException::covers)
+            .collect();
+        if covered.is_empty() {
+            continue;
         }
+        let exempt = Expr::And(
+            Box::new(any_of_these(covered)),
+            Box::new(Expr::Not(Box::new(unclean_path()))),
+        );
+        let condition = std::mem::replace(&mut rule.condition, Expr::Bool(false));
+        rule.condition = Expr::And(Box::new(condition), Box::new(Expr::Not(Box::new(exempt))));
     }
 }
 

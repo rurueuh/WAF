@@ -1,8 +1,9 @@
 use crate::arena::Scratch;
-use crate::bytecode::{FieldId, TransformOp};
+use crate::bytecode::{FieldId, Phase, TransformOp};
 use crate::http::RequestView;
 use crate::value::Value;
 use bumpalo::Bump;
+use std::cell::RefCell;
 use waf_parsers::{decode, normalize, values};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ impl Default for EngineConfig {
 pub struct ExecutionContext {
     pub request: RequestView,
     pub config: EngineConfig,
-    scratch: Scratch,
+    scratch: RefCell<Scratch>,
 }
 
 impl ExecutionContext {
@@ -41,25 +42,34 @@ impl ExecutionContext {
         Self {
             request,
             config,
-            scratch: Scratch::with_capacity(4096),
+            scratch: RefCell::new(Scratch::with_capacity(4096)),
         }
     }
 
-    #[inline]
-    pub fn bump(&self) -> &Bump {
-        self.scratch.bump()
-    }
-
-    pub fn reset_scratch(&mut self) {
-        self.scratch.reset();
-    }
-
     pub fn scratch_bytes(&self) -> usize {
-        self.scratch.allocated_bytes()
+        self.scratch.borrow().allocated_bytes()
+    }
+
+    pub fn input_size(&self, phase: Phase) -> usize {
+        let body = match phase {
+            Phase::Body => self.request.body().len(),
+            _ => 0,
+        };
+        self.request.head_size() + body
+    }
+
+    pub(crate) fn take_scratch(&self, bytes: usize) -> Scratch {
+        let mut scratch = self.scratch.take();
+        scratch.reserve(bytes);
+        scratch
+    }
+
+    pub(crate) fn return_scratch(&self, scratch: Scratch) {
+        self.scratch.replace(scratch);
     }
 
     #[inline]
-    pub fn resolve_field(&self, field: FieldId) -> Value<'_> {
+    pub fn resolve_field<'c>(&'c self, field: FieldId, bump: &'c Bump) -> Value<'c> {
         match field {
             FieldId::Method => Value::Bytes(self.request.method()),
             FieldId::Uri => Value::Bytes(self.request.uri()),
@@ -71,8 +81,8 @@ impl ExecutionContext {
             FieldId::RemoteAddr => Value::Bytes(self.request.remote_addr()),
             FieldId::Version => Value::Bytes(self.request.version().as_bytes()),
             FieldId::ContentType => Value::Bytes(self.request.content_type().unwrap_or(&[])),
-            FieldId::UserAgent => self.header(b"user-agent"),
-            FieldId::Headers => self.all_header_values(),
+            FieldId::UserAgent => self.header(b"user-agent", bump),
+            FieldId::Headers => self.all_header_values(bump),
             FieldId::ContentLength => Value::Int(
                 self.request
                     .content_length()
@@ -82,19 +92,17 @@ impl ExecutionContext {
         }
     }
 
-    pub fn all_header_values(&self) -> Value<'_> {
+    pub fn all_header_values<'c>(&'c self, bump: &'c Bump) -> Value<'c> {
         let headers = self.request.headers();
         if headers.is_empty() {
             return Value::Bytes(&[]);
         }
-        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
-        for h in headers {
-            values::push_value(&mut out, &h.value);
-        }
-        Value::List(out.into_bump_slice())
+        let total = headers.iter().map(|h| h.value.len() + 1).sum();
+        joined(headers.iter().map(|h| h.value.as_ref()), total, bump)
     }
 
-    pub fn header(&self, name: &[u8]) -> Value<'_> {
+    pub fn header<'c>(&'c self, name: &[u8], bump: &'c Bump) -> Value<'c> {
+        let total = self.request.header_values(name).map(|v| v.len() + 1).sum();
         let mut values = self.request.header_values(name);
         let Some(first) = values.next() else {
             return Value::Bytes(&[]);
@@ -102,16 +110,11 @@ impl ExecutionContext {
         let Some(second) = values.next() else {
             return Value::Bytes(first);
         };
-        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
-        values::push_value(&mut out, first);
-        values::push_value(&mut out, second);
-        for v in values {
-            values::push_value(&mut out, v);
-        }
-        Value::List(out.into_bump_slice())
+        joined([first, second].into_iter().chain(values), total, bump)
     }
 
-    pub fn param(&self, name: &[u8]) -> Value<'_> {
+    pub fn param<'c>(&'c self, name: &[u8], bump: &'c Bump) -> Value<'c> {
+        let total = self.request.param_values(name).map(|v| v.len() + 1).sum();
         let mut values = self.request.param_values(name);
         let Some(first) = values.next() else {
             return Value::Bytes(&[]);
@@ -119,24 +122,27 @@ impl ExecutionContext {
         let Some(second) = values.next() else {
             return Value::Bytes(first);
         };
-        let mut out = bumpalo::collections::Vec::new_in(self.scratch.bump());
-        values::push_value(&mut out, first);
-        values::push_value(&mut out, second);
-        for v in values {
-            values::push_value(&mut out, v);
-        }
-        Value::List(out.into_bump_slice())
+        joined([first, second].into_iter().chain(values), total, bump)
     }
 
     #[inline]
     pub fn cookie(&self, name: &[u8]) -> Value<'_> {
         Value::Bytes(self.request.cookie(name).unwrap_or(&[]))
     }
+}
 
+fn joined<'c>(values: impl Iterator<Item = &'c [u8]>, total: usize, bump: &'c Bump) -> Value<'c> {
+    let mut out = bumpalo::collections::Vec::with_capacity_in(total, bump);
+    for v in values {
+        values::push_value(&mut out, v);
+    }
+    Value::List(out.into_bump_slice())
+}
+
+impl TransformOp {
     #[inline]
-    pub fn transform<'c>(&'c self, op: TransformOp, input: &'c [u8]) -> &'c [u8] {
-        let b = self.scratch.bump();
-        match op {
+    pub fn apply<'c>(self, input: &'c [u8], b: &'c Bump) -> &'c [u8] {
+        match self {
             TransformOp::Lowercase => decode::to_lower(input, b),
             TransformOp::PercentDecode => decode::percent_decode(input, b),
             TransformOp::PercentDecodeTwice => decode::percent_decode_twice(input, b),
@@ -154,15 +160,15 @@ impl ExecutionContext {
         }
     }
 
-    pub fn transform_each<'c>(&'c self, op: TransformOp, list: &'c [u8]) -> &'c [u8] {
-        let b = self.scratch.bump();
-        let mut out = bumpalo::collections::Vec::with_capacity_in(list.len(), b);
+    pub fn apply_each<'c>(self, list: &'c [u8], b: &'c Bump) -> &'c [u8] {
+        let mut out =
+            bumpalo::collections::Vec::with_capacity_in(list.len() * self.output_factor(), b);
         for item in list.split(|&c| c == values::VALUE_SEP) {
-            let item_out = self.transform(op, item);
+            let item_out = self.apply(item, b);
             if item_out.is_empty() {
                 continue;
             }
-            if op.yields_list() {
+            if self.yields_list() {
                 if !out.is_empty() {
                     out.push(values::VALUE_SEP);
                 }

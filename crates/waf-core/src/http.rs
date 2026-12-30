@@ -86,6 +86,11 @@ impl RequestView {
         &self.headers
     }
 
+    pub fn head_size(&self) -> usize {
+        let headers: usize = self.headers.iter().map(|h| h.value.len() + 1).sum();
+        self.uri.len() + headers
+    }
+
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
         self.headers
             .iter()

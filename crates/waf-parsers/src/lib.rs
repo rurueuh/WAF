@@ -59,6 +59,18 @@ impl Detector {
         }
     }
 
+    pub fn run_masks(self, input: &[u8], masks: &[u16], best: &mut [u8]) {
+        match self {
+            Detector::Sqli => sqli::detect_masks(input, masks, best),
+            _ => {
+                let confidence = self.run(input).confidence;
+                for b in best {
+                    *b = confidence.max(*b);
+                }
+            }
+        }
+    }
+
     pub fn signal_mask(self, name: &[u8]) -> Option<u16> {
         match self {
             Detector::Sqli => sqli::signal_mask(name),

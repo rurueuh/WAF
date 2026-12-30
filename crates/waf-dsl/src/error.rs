@@ -20,6 +20,9 @@ pub enum DslError {
         source: regex::Error,
     },
 
+    #[error("{0} path exceptions, at most {max} are allowed", max = crate::MAX_EXCEPTIONS)]
+    TooManyExceptions(usize),
+
     #[error("invalid pattern set: {0}")]
     PatternSet(String),
 

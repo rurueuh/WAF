@@ -13,6 +13,7 @@ fn hex_val(b: u8) -> Option<u32> {
 }
 
 pub const VALUE_SEP: u8 = 0x1E;
+pub const MULTIPART_OUTPUT_FACTOR: usize = MAX_BOUNDARY_CANDIDATES + 1;
 
 pub fn push_value(out: &mut BVec<'_, u8>, value: &[u8]) {
     if !out.is_empty() {
@@ -421,6 +422,7 @@ fn header_end(s: &[u8], from: usize, boundary: &[u8]) -> HeaderEnd {
 struct PartScan {
     named: bool,
     incomplete: bool,
+    full: bool,
 }
 
 fn parts_with_boundary(s: &[u8], boundary: &[u8], scan: &mut PartScan, out: &mut BVec<'_, u8>) {
@@ -462,6 +464,10 @@ fn parts_with_boundary(s: &[u8], boundary: &[u8], scan: &mut PartScan, out: &mut
                     PartKind::Field => {
                         scan.named = true;
                         if !body.is_empty() {
+                            if out.len() + usize::from(!out.is_empty()) + body.len() > s.len() {
+                                scan.full = true;
+                                return;
+                            }
                             push_value(out, body);
                         }
                     }
@@ -476,22 +482,77 @@ fn parts_with_boundary(s: &[u8], boundary: &[u8], scan: &mut PartScan, out: &mut
     scan.incomplete = true;
 }
 
-pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
-    let mut out = BVec::with_capacity_in(input.len(), bump);
-    let Some(candidates) = boundary_candidates(input) else {
-        push_value(&mut out, input);
-        return out.into_bump_slice();
-    };
-    let mut scan = PartScan {
-        named: false,
-        incomplete: false,
-    };
-    for boundary in candidates.as_slice() {
-        parts_with_boundary(input, boundary, &mut scan, &mut out);
+#[derive(Default)]
+pub struct MultipartRounds {
+    next: usize,
+    named: bool,
+    incomplete: bool,
+    raw: bool,
+    more: bool,
+}
+
+impl MultipartRounds {
+    pub fn more(&self) -> bool {
+        self.more
     }
-    let unparsed = !scan.named && candidates.len > 0 && mentions_disposition(input);
-    if scan.incomplete || unparsed {
-        push_value(&mut out, input);
+
+    pub fn next_values<'b>(&mut self, input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+        let mut out = BVec::with_capacity_in(input.len(), bump);
+        self.more = false;
+        if self.raw {
+            push_value(&mut out, input);
+            return out.into_bump_slice();
+        }
+        let Some(candidates) = boundary_candidates(input) else {
+            push_value(&mut out, input);
+            return out.into_bump_slice();
+        };
+        while self.next < candidates.len {
+            let mut scan = PartScan {
+                named: false,
+                incomplete: false,
+                full: false,
+            };
+            let before = out.len();
+            parts_with_boundary(input, candidates.lines[self.next], &mut scan, &mut out);
+            if scan.full && before == 0 {
+                scan.incomplete = true;
+            } else if scan.full {
+                out.truncate(before);
+                self.more = true;
+                return out.into_bump_slice();
+            }
+            self.named |= scan.named;
+            self.incomplete |= scan.incomplete;
+            self.next += 1;
+        }
+        let unparsed = !self.named && candidates.len > 0 && mentions_disposition(input);
+        if self.incomplete || unparsed {
+            if out.is_empty() {
+                push_value(&mut out, input);
+            } else {
+                self.raw = true;
+                self.more = true;
+            }
+        }
+        out.into_bump_slice()
+    }
+}
+
+pub fn multipart_values<'b>(input: &'b [u8], bump: &'b Bump) -> &'b [u8] {
+    let mut rounds = MultipartRounds::default();
+    let first = rounds.next_values(input, bump);
+    if !rounds.more() {
+        return first;
+    }
+    let mut out = BVec::with_capacity_in(first.len() + input.len() + 1, bump);
+    out.extend_from_slice(first);
+    while rounds.more() {
+        let values = rounds.next_values(input, bump);
+        if !values.is_empty() {
+            out.push(VALUE_SEP);
+            out.extend_from_slice(values);
+        }
     }
     out.into_bump_slice()
 }
