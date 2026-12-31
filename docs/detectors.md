@@ -26,6 +26,9 @@ make a difference, and the highest result is kept.
 
 Known miss: a value that is only a column name (`?id=id`).
 
+Ordinary text such as `size 10 or 11 < 50 euros` or `(select 2 options)` passes. A few texts still look like SQL, for
+example `6'2" and 180`: use an [exception](rules.md#exceptions) for such a field.
+
 ## xss
 
 Looks for HTML tags that can run code, event attributes such as `onerror=`, `javascript:` addresses, and calls such

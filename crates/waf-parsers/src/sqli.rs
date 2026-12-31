@@ -919,7 +919,7 @@ fn score(
         confidence += 35;
         signature = "sqli/comment-terminator";
     }
-    if mask & signals::TAUTOLOGY != 0 && broke_out && breakout_into_comment(toks) {
+    if mask & signals::TAUTOLOGY != 0 && broke_out && breakout_into_comment(input, toks) {
         confidence += 55;
         signature = "sqli/comment-terminator";
     }
@@ -962,11 +962,16 @@ fn condition_probe(input: &[u8], toks: &[Token], breakout: bool) -> Option<u32> 
     for (idx, t) in toks.iter().enumerate() {
         let weight = match t.kind {
             Tk::LParen if subquery_as_operand(input, toks, idx) => 60,
-            Tk::Keyword if slice_eq_ic(input, t, b"where") && compares_equal(input, toks, idx) => {
-                55
-            }
+            Tk::Keyword if filters_on_literals(input, toks, idx) => 55,
             Tk::Keyword if breakout && idx == 1 && orders_by_number(input, toks, idx) => 45,
-            Tk::Logic if breakout && idx <= 4 && compares_numbers(toks, idx) => 45,
+            Tk::Logic
+                if breakout
+                    && idx <= 4
+                    && only_literals(&toks[..idx])
+                    && compares_numbers(toks, idx) =>
+            {
+                45
+            }
             Tk::Logic if probes_function(input, toks, idx) => 55,
             _ => continue,
         };
@@ -985,19 +990,79 @@ fn subquery_as_operand(input: &[u8], toks: &[Token], open: usize) -> bool {
     let Some(first) = next_index(toks, sel) else {
         return false;
     };
-    let projection = match toks[first].kind {
-        Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::LParen => true,
-        Tk::Op => slice_eq_ic(input, &toks[first], b"*"),
-        Tk::Keyword => slice_eq_ic(input, &toks[first], b"case"),
+    let Some(operator) = toks[..open]
+        .iter()
+        .rposition(|t| !matches!(t.kind, Tk::LParen | Tk::Comment | Tk::VersionedComment))
+        .filter(|&at| matches!(toks[at].kind, Tk::Op | Tk::Cmp | Tk::Logic))
+    else {
+        return false;
+    };
+    match toks[first].kind {
+        Tk::Var | Tk::DangerFn => true,
+        Tk::Num | Tk::Str | Tk::LParen => {
+            selects_literals(toks, first, literal_operand_before(toks, operator))
+        }
+        Tk::Op => {
+            slice_eq_ic(input, &toks[first], b"*")
+                && next_index(toks, first).is_some_and(|t| toks[t].kind == Tk::Keyword)
+        }
+        Tk::Keyword => {
+            slice_eq_ic(input, &toks[first], b"case")
+                && next_index(toks, first)
+                    .is_some_and(|t| toks[t].kind != Tk::Word || word_is(input, &toks[t], b"when"))
+        }
         Tk::Word => calls_with_arguments(input, &toks[first]),
         _ => false,
-    };
-    projection
-        && toks[..open]
-            .iter()
-            .rev()
-            .find(|t| !matches!(t.kind, Tk::LParen | Tk::Comment | Tk::VersionedComment))
-            .is_some_and(|t| matches!(t.kind, Tk::Op | Tk::Cmp | Tk::Logic))
+    }
+}
+
+fn selects_literals(toks: &[Token], first: usize, compared: bool) -> bool {
+    let mut depth = 1usize;
+    for (at, t) in toks.iter().enumerate().skip(first) {
+        match t.kind {
+            Tk::Num | Tk::Str | Tk::Comma | Tk::Op | Tk::Comment | Tk::VersionedComment => {}
+            Tk::LParen => depth += 1,
+            Tk::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return compared
+                        || next_index(toks, at).is_some_and(|n| toks[n].kind == Tk::Cmp);
+                }
+            }
+            Tk::Keyword | Tk::Cmp | Tk::Var | Tk::DangerFn => return true,
+            _ => return false,
+        }
+    }
+    compared
+}
+
+fn word_is(input: &[u8], t: &Token, word: &[u8]) -> bool {
+    input[t.start as usize..t.end as usize].eq_ignore_ascii_case(word)
+}
+
+fn only_literals(toks: &[Token]) -> bool {
+    toks.iter().all(|t| {
+        matches!(
+            t.kind,
+            Tk::Str | Tk::Num | Tk::LParen | Tk::RParen | Tk::Comment | Tk::VersionedComment
+        )
+    })
+}
+
+fn filters_on_literals(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    if !slice_eq_ic(input, &toks[idx], b"where") || !compares_equal(input, toks, idx) {
+        return false;
+    }
+    let after = after_comparison(toks, idx)
+        .and_then(|end| toks.get(end))
+        .map(|t| t.kind);
+    let operand_before = idx > 0 && matches!(toks[idx - 1].kind, Tk::Num | Tk::Str | Tk::RParen)
+        || idx > 1 && slice_eq_ic(input, &toks[idx - 2], b"select");
+    match after {
+        Some(Tk::Word) => false,
+        Some(Tk::Keyword | Tk::Comment | Tk::VersionedComment | Tk::RParen) => true,
+        _ => operand_before,
+    }
 }
 
 fn calls_with_arguments(input: &[u8], name: &Token) -> bool {
@@ -1069,6 +1134,18 @@ fn opens_stacked_condition(input: &[u8], toks: &[Token], idx: usize) -> bool {
     slice_eq_ic(input, &toks[idx], b"if")
         && toks.get(idx + 1).is_some_and(|t| t.kind == Tk::LParen)
         && compares_numbers(toks, idx)
+        && after_comparison(toks, idx).is_some_and(|end| {
+            toks[end..]
+                .iter()
+                .find(|t| !matches!(t.kind, Tk::RParen | Tk::Comma))
+                .is_some_and(|t| is_statement_keyword(input, t))
+        })
+}
+
+fn after_comparison(toks: &[Token], idx: usize) -> Option<usize> {
+    let left = next_meaningful(toks, idx)?;
+    let operator = next_meaningful(toks, left)?;
+    Some(next_meaningful(toks, operator)? + 1)
 }
 
 fn has_hard_sql_structure(
@@ -1077,7 +1154,7 @@ fn has_hard_sql_structure(
     open_breakout: bool,
     stacked: bool,
 ) -> bool {
-    if stacked || breakout_is_structural(toks, open_breakout) {
+    if stacked || breakout_is_structural(input, toks, open_breakout) {
         return true;
     }
     if select_with_timing_call(input, toks) {
@@ -1117,8 +1194,8 @@ fn has_hard_sql_structure(
     false
 }
 
-fn breakout_is_structural(toks: &[Token], open_breakout: bool) -> bool {
-    if !open_breakout || toks.len() < 2 {
+fn breakout_is_structural(input: &[u8], toks: &[Token], open_breakout: bool) -> bool {
+    if !open_breakout || toks.len() < 2 || dash_after_plural(input, toks) {
         return false;
     }
     matches!(
@@ -1427,10 +1504,22 @@ fn breakout_operand_score(input: &[u8], ta: &Token, broke_out: bool) -> Option<u
     None
 }
 
-fn breakout_into_comment(toks: &[Token]) -> bool {
+fn breakout_into_comment(input: &[u8], toks: &[Token]) -> bool {
     toks.len() >= 2
         && toks[0].kind == Tk::Str
         && matches!(toks[1].kind, Tk::Comment | Tk::VersionedComment)
+        && !dash_after_plural(input, toks)
+}
+
+fn dash_after_plural(input: &[u8], toks: &[Token]) -> bool {
+    let quote = (toks[0].end as usize).saturating_sub(1);
+    let text = &input[toks[1].start as usize..toks[1].end as usize];
+    toks[1].kind == Tk::Comment
+        && !text.starts_with(b"/*")
+        && quote > 1
+        && input[quote - 1].eq_ignore_ascii_case(&b's')
+        && input[quote - 2].is_ascii_alphabetic()
+        && text.iter().filter(|b| b.is_ascii_alphanumeric()).count() >= 3
 }
 
 fn numeric_boolean_chain(input: &[u8], toks: &[Token]) -> bool {
@@ -1464,6 +1553,7 @@ fn or_truthy_head(input: &[u8], toks: &[Token]) -> bool {
         && toks[1].kind == Tk::Logic
         && toks[2].kind == Tk::Num
         && num_is_truthy(&input[toks[2].start as usize..toks[2].end as usize])
+        && toks.get(3).is_none_or(|t| t.kind != Tk::Word)
 }
 
 fn num_is_truthy(s: &[u8]) -> bool {

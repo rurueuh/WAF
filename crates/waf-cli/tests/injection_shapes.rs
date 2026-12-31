@@ -62,16 +62,21 @@ fn in_path(prog: &Program, text: &str) -> bool {
 
 fn check(attacks: &[&str], harmless: &[&str]) {
     let prog = program();
-    for text in attacks {
-        assert!(in_query(&prog, text), "query passed: {text}");
-        assert!(in_form(&prog, text), "form passed: {text}");
-        assert!(in_json(&prog, text), "json passed: {text}");
+    let mut wrong = Vec::new();
+    for (texts, expected) in [(attacks, true), (harmless, false)] {
+        for text in texts {
+            for (place, got) in [
+                ("query", in_query(&prog, text)),
+                ("form", in_form(&prog, text)),
+                ("json", in_json(&prog, text)),
+            ] {
+                if got != expected {
+                    wrong.push(format!("{place} blocked={got}: {text}"));
+                }
+            }
+        }
     }
-    for text in harmless {
-        assert!(!in_query(&prog, text), "query blocked: {text}");
-        assert!(!in_form(&prog, text), "form blocked: {text}");
-        assert!(!in_json(&prog, text), "json blocked: {text}");
-    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -254,4 +259,155 @@ fn headers() {
         "user-agent",
         "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0"
     ));
+}
+
+#[test]
+fn ordinary_text_passes() {
+    check(
+        &[
+            "1 and 5=(select 5 from t)",
+            "1-(select 1)",
+            "1 and (select 1)=1",
+            "x' and 3<4",
+            "x') and 3=4--",
+            "x\" and 1",
+            "admin'--",
+            "admin' #",
+            "admin' -- comment",
+            "5'+(SELECT abcd WHERE 74=74 AND 98=86-- ",
+            "1'); IF((80=70),SELECT 80,DROP FUNCTION f);#",
+            "a' -- -",
+            "`-alert`1`",
+            "1\"-alert(1)",
+        ],
+        &[
+            "Breakfast and (select 1 option)",
+            "Menu = (select 2 dishes)",
+            "Room type - (select 1)",
+            "Delivery & (select 2 options)",
+            "Full name / (select 1)",
+            "Pizza + (select 3 toppings)",
+            "Extras - (select (max 3) toppings)",
+            "Kid's shoes 30 or 31 < 40",
+            "men's size 10 or 11 < 50 euros",
+            "That's 5 and 3 > 2",
+            "The students' exam: 5 and 5 = 10",
+            "filter where 5 = 5 stars",
+            "where 2025 = 2025",
+            "x = 1; if (0 == 0) return",
+            "The Beatles' #1 hits",
+            "Boys' -- cover.jpg",
+            "kids'--shoes",
+            "I'm 5'10\" and 160 lbs",
+            "Monitor 24\", alert(s) by mail",
+            "TV 55\", confirm(s) order",
+            "The `system prompt`s and `user prompt`s",
+            "See document [\"Cookie policy\"]",
+            "Price 10\" x 12\", 5 pieces",
+        ],
+    );
+}
+
+#[test]
+fn ordinary_words_that_are_also_commands() {
+    check(
+        &[
+            "1;id",
+            "1|id",
+            "127.0.0.1 & id",
+            "127.0.0.1 | id",
+            "; id",
+            "x && id",
+            "x || ls",
+            "1;ls -la",
+            "a | cat /srv/x",
+            "; cat hosts",
+            "x; ping -c 3 a.example",
+            "| php -r x",
+            "1;nc a.example 4444",
+            "x | whoami",
+            "x|sh",
+            "`id`",
+            "`curl a.example`",
+            "x`whoami`",
+        ],
+        &[
+            "Java | Python | PHP",
+            "Java|Python|PHP",
+            "Passport & ID",
+            "Passport & ID - both sides",
+            "run `python main.py` first",
+            "the `id` column",
+            "`id` is required",
+            "dog; cat",
+            "dog; cat - 5 euros",
+            "dogs; cat food",
+            "| id | name |\n|----|------|\n| 1 | Ann |",
+            "| name | id |\n|------|----|",
+            "Linux | Bash",
+            "tennis; ping pong",
+            "Perl; PHP; Python",
+            "zip; rm; bin",
+            "You can use `curl` to call it",
+            "```bash\n    --name=value\n```",
+        ],
+    );
+}
+
+#[test]
+fn script_scheme_in_titles() {
+    let prog = program();
+    for uri in [
+        "/s?q=JavaScript%3A+The+Good+Parts",
+        "/s?q=JavaScript%3A%20The%20Good%20Parts&page=2",
+        "/s?q=JavaScript%3A+The+Good+Parts&page=2&sort=asc",
+    ] {
+        assert!(!blocked(&prog, "GET", uri, &[], ""), "blocked: {uri}");
+    }
+    let form = [("content-type", FORM)];
+    let body = "title=JavaScript%3A+The+Good+Parts&author=Bob";
+    assert!(!blocked(&prog, "POST", "/f", &form, body));
+    for uri in [
+        "/s?q=javascript%3Aalert(1)&page=2",
+        "/s?q=javascript%3A+alert(1)&page=2",
+        "/s?q=javascript%3A%20a%3Dalert&page=2",
+    ] {
+        assert!(blocked(&prog, "GET", uri, &[], ""), "passed: {uri}");
+    }
+}
+
+#[test]
+fn ordinary_paths() {
+    let prog = program();
+    for text in [
+        "kids'--shoes",
+        "Boys' -- cover.jpg",
+        "The Beatles' #1 hits",
+        "globalThis.js",
+        "globalThis.min.js",
+        "globalThis.d.ts",
+        "globalThis.html",
+        "Dog & cat - garden.jpg",
+    ] {
+        assert!(!in_path(&prog, text), "path blocked: {text}");
+    }
+    for text in ["globalThis.process.exit()", "globalThis[a]", "admin'--"] {
+        assert!(in_path(&prog, text), "path passed: {text}");
+    }
+}
+
+#[test]
+fn pasted_mail_text() {
+    let prog = program();
+    for text in [
+        "Hello,\nMail from: client\nplease call",
+        "Hello,\nMail from: anna@a.example\nplease call",
+        "List\nRcpt to: Anna",
+    ] {
+        assert!(!in_form(&prog, text), "form blocked: {text}");
+        assert!(!in_json(&prog, text), "json blocked: {text}");
+        assert!(!in_path(&prog, text), "path blocked: {text}");
+    }
+    assert!(in_form(&prog, "a\r\nMAIL FROM:<b@c.example>\r\n"));
+    assert!(in_form(&prog, "a\r\nmail from:<b@c.example>\r\n"));
 }

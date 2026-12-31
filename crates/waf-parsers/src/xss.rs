@@ -1,5 +1,5 @@
 use crate::Detection;
-use memchr::{memchr, memchr2_iter};
+use memchr::{memchr, memchr2_iter, memchr_iter};
 
 pub fn detect(input: &[u8]) -> Detection {
     let mut confidence: u32 = 0;
@@ -198,29 +198,44 @@ fn scheme_is_prose(input: &[u8]) -> bool {
     let Some(first) = find_ci(input, SCRIPT_SCHEME) else {
         return false;
     };
-    let rest = &input[first + SCRIPT_SCHEME.len()..];
-    let code = rest
-        .iter()
-        .any(|b| matches!(b, b'`' | b'=' | b'{' | b'$' | b'[' | b'\\'))
-        || rest
-            .windows(2)
-            .any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_') || w == b"()");
-    if code {
-        return false;
-    }
-    let mut from = first;
-    while let Some(at) = find_ci(&input[from..], SCRIPT_SCHEME) {
-        from += at + SCRIPT_SCHEME.len();
-        if input.get(from) != Some(&b' ') {
+    let mut rest = &input[first + SCRIPT_SCHEME.len()..];
+    loop {
+        let next = find_ci(rest, SCRIPT_SCHEME);
+        let text = &rest[..next.unwrap_or(rest.len())];
+        if !matches!(text.first(), Some(b' ' | b'+')) || looks_like_code(&text[..value_end(text)]) {
             return false;
         }
+        match next {
+            Some(at) => rest = &rest[at + SCRIPT_SCHEME.len()..],
+            None => return true,
+        }
     }
-    true
+}
+
+fn looks_like_code(text: &[u8]) -> bool {
+    text.iter()
+        .any(|b| matches!(b, b'`' | b'=' | b'{' | b'$' | b'[' | b'\\'))
+        || text
+            .windows(2)
+            .any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_') || w == b"()")
+}
+
+fn value_end(rest: &[u8]) -> usize {
+    memchr_iter(b'&', rest)
+        .find(|&at| {
+            let name = rest[at + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            name > 0 && rest.get(at + 1 + name) == Some(&b'=')
+        })
+        .unwrap_or(rest.len())
 }
 
 fn script_call(input: &[u8]) -> Option<(u32, &'static str)> {
     let breakouts = quote_breakouts(input);
     let mut best: Option<(u32, &'static str)> = None;
+    let (mut ticks, mut counted) = (0, 0);
     let mut i = 0;
     while i < input.len() {
         let starts = is_name_byte(input[i]) && (i == 0 || !is_name_byte(input[i - 1]));
@@ -238,14 +253,16 @@ fn script_call(input: &[u8]) -> Option<(u32, &'static str)> {
             return Some((60, "xss/cookie-access"));
         }
         if CALLABLE.iter().any(|c| name.eq_ignore_ascii_case(c)) {
-            if calls_indirectly(input, i, rest) {
+            ticks += memchr_iter(b'`', &input[counted..i]).count();
+            counted = i;
+            if calls_indirectly(input, i, rest, ticks % 2 == 1) {
                 return Some((60, "xss/indirect-call"));
             }
             if rest.first() == Some(&b'(') {
                 if name.eq_ignore_ascii_case(b"eval") && decodes_text(rest) {
                     return Some((60, "xss/decoded-script"));
                 }
-                if breakouts.reach(i) {
+                if breakouts.reach(i) && !is_plural_ending(rest) {
                     best = Some((40, "xss/quote-breakout"));
                 }
             }
@@ -255,11 +272,15 @@ fn script_call(input: &[u8]) -> Option<(u32, &'static str)> {
     best
 }
 
+fn is_plural_ending(rest: &[u8]) -> bool {
+    rest.starts_with(b"(s)") || rest.starts_with(b"(es)")
+}
+
 fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
 }
 
-fn calls_indirectly(input: &[u8], start: usize, rest: &[u8]) -> bool {
+fn calls_indirectly(input: &[u8], start: usize, rest: &[u8], in_span: bool) -> bool {
     let before = start.checked_sub(1).map(|p| input[p]);
     if INDIRECT.iter().any(|form| rest.starts_with(form)) {
         return true;
@@ -267,7 +288,9 @@ fn calls_indirectly(input: &[u8], start: usize, rest: &[u8]) -> bool {
     if before == Some(b'(') && rest.starts_with(b")(") {
         return true;
     }
+    let closes_span = in_span && before == Some(b' ');
     before != Some(b'`')
+        && !closes_span
         && rest.first() == Some(&b'`')
         && rest
             .get(1)
@@ -282,6 +305,7 @@ fn reads_cookie(rest: &[u8]) -> bool {
         && b"cookie"
             .iter()
             .all(|want| inner.next().is_some_and(|b| b.eq_ignore_ascii_case(want)))
+        && matches!(inner.next(), Some(b'\'' | b'"' | b'`'))
 }
 
 fn decodes_text(rest: &[u8]) -> bool {

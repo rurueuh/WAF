@@ -210,7 +210,7 @@ rule "mail-command" {
     severity high
     msg "Mail server command injection in the request URL"
     tags ["mail", "owasp-a03"]
-    when url_decode2(uri) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
+    when url_decode2(uri) matches /[\r\n]\s*(((RCPT TO|MAIL FROM)\s*:\s*<?[^\s<>@]+@|(?i:rcpt to|mail from)\s*:\s*<[^\s<>@]*@)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
         block
         score 8
     }
@@ -222,7 +222,7 @@ rule "mail-command-body" {
     severity high
     msg "Mail server command injection in a form value"
     tags ["mail", "owasp-a03"]
-    when param_values(body) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ or multipart_values(body) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
+    when param_values(body) matches /[\r\n]\s*(((RCPT TO|MAIL FROM)\s*:\s*<?[^\s<>@]+@|(?i:rcpt to|mail from)\s*:\s*<[^\s<>@]*@)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ or multipart_values(body) matches /[\r\n]\s*(((RCPT TO|MAIL FROM)\s*:\s*<?[^\s<>@]+@|(?i:rcpt to|mail from)\s*:\s*<[^\s<>@]*@)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
         block
         score 8
     }
