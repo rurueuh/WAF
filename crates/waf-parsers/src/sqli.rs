@@ -437,7 +437,12 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], from: usize, lead: Option<u
                         }
                     }
                 }
-                ts.push(Tk::Num, start, i);
+                if ordinal_suffix(&input[start..i], &input[i..]) {
+                    i += 2;
+                    ts.push(Tk::Word, start, i);
+                } else {
+                    ts.push(Tk::Num, start, i);
+                }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
@@ -554,6 +559,17 @@ fn tokenize_into(ts: &mut TokenStream, input: &[u8], from: usize, lead: Option<u
     }
 }
 
+fn ordinal_suffix(number: &[u8], rest: &[u8]) -> bool {
+    number.iter().all(u8::is_ascii_digit)
+        && rest.len() >= 2
+        && [b"st", b"nd", b"rd", b"th"]
+            .iter()
+            .any(|suffix| rest[..2].eq_ignore_ascii_case(*suffix))
+        && !rest
+            .get(2)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
 fn classify_word(word: &[u8], followed_by_paren: bool) -> Tk {
     if word.len() >= KW_BUF {
         return Tk::Word;
@@ -646,6 +662,11 @@ fn is_hard_danger_fn(w: &[u8]) -> bool {
             | b"current_user"
             | b"gtid_subset"
             | b"json_keys"
+            | b"json_depth"
+            | b"json_extract"
+            | b"json_length"
+            | b"json_storage_size"
+            | b"json_value"
             | b"json_arrayagg"
             | b"name_const"
             | b"uuid_to_bin"
@@ -914,6 +935,17 @@ fn score(
         confidence += 55;
         signature = "sqli/tautology";
     }
+    if mask & signals::TAUTOLOGY != 0 {
+        let breakout = broke_out && unbalanced;
+        if let Some(weight) = condition_probe(input, toks, breakout) {
+            confidence += weight;
+            signature = "sqli/condition";
+        }
+    }
+    if mask & signals::FUNCTION != 0 && calls_database_package(input, toks) {
+        confidence += 65;
+        signature = "sqli/database-package";
+    }
     if unbalanced && confidence > 0 {
         confidence += 15;
     }
@@ -923,6 +955,120 @@ fn score(
         confidence,
         signature: if confidence == 0 { "" } else { signature },
     }
+}
+
+fn condition_probe(input: &[u8], toks: &[Token], breakout: bool) -> Option<u32> {
+    let mut best = None;
+    for (idx, t) in toks.iter().enumerate() {
+        let weight = match t.kind {
+            Tk::LParen if subquery_as_operand(input, toks, idx) => 60,
+            Tk::Keyword if slice_eq_ic(input, t, b"where") && compares_equal(input, toks, idx) => {
+                55
+            }
+            Tk::Keyword if breakout && idx == 1 && orders_by_number(input, toks, idx) => 45,
+            Tk::Logic if breakout && idx <= 4 && compares_numbers(toks, idx) => 45,
+            Tk::Logic if probes_function(input, toks, idx) => 55,
+            _ => continue,
+        };
+        best = best.max(Some(weight));
+    }
+    best
+}
+
+fn subquery_as_operand(input: &[u8], toks: &[Token], open: usize) -> bool {
+    let Some(sel) = next_index(toks, open) else {
+        return false;
+    };
+    if toks[sel].kind != Tk::Keyword || !slice_eq_ic(input, &toks[sel], b"select") {
+        return false;
+    }
+    let Some(first) = next_index(toks, sel) else {
+        return false;
+    };
+    let projection = match toks[first].kind {
+        Tk::Num | Tk::Str | Tk::Var | Tk::DangerFn | Tk::LParen => true,
+        Tk::Op => slice_eq_ic(input, &toks[first], b"*"),
+        Tk::Keyword => slice_eq_ic(input, &toks[first], b"case"),
+        Tk::Word => calls_with_arguments(input, &toks[first]),
+        _ => false,
+    };
+    projection
+        && toks[..open]
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind, Tk::LParen | Tk::Comment | Tk::VersionedComment))
+            .is_some_and(|t| matches!(t.kind, Tk::Op | Tk::Cmp | Tk::Logic))
+}
+
+fn calls_with_arguments(input: &[u8], name: &Token) -> bool {
+    let rest = &input[name.end as usize..];
+    rest.first() == Some(&b'(') && !rest[1..].starts_with(b"s)") && !rest[1..].starts_with(b"es)")
+}
+
+fn literal_comparison(toks: &[Token], idx: usize) -> Option<(&Token, &Token, &Token)> {
+    let a = next_meaningful(toks, idx)?;
+    let b = next_meaningful(toks, a)?;
+    let c = next_meaningful(toks, b)?;
+    let literal = |t: &Token| matches!(t.kind, Tk::Num | Tk::Str);
+    (literal(&toks[a]) && toks[b].kind == Tk::Cmp && literal(&toks[c]))
+        .then_some((&toks[a], &toks[b], &toks[c]))
+}
+
+fn compares_equal(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    literal_comparison(toks, idx).is_some_and(|(a, cmp, c)| {
+        is_equality_cmp(input, cmp) && operands_always_equal(input, a, c)
+    })
+}
+
+fn compares_numbers(toks: &[Token], idx: usize) -> bool {
+    literal_comparison(toks, idx).is_some_and(|(a, _, c)| a.kind == Tk::Num && c.kind == Tk::Num)
+}
+
+fn orders_by_number(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    let (Some(by), Some(number)) = (toks.get(idx + 1), toks.get(idx + 2)) else {
+        return false;
+    };
+    slice_eq_ic(input, &toks[idx], b"order")
+        && slice_eq_ic(input, by, b"by")
+        && number.kind == Tk::Num
+        && toks
+            .get(idx + 3)
+            .is_none_or(|t| matches!(t.kind, Tk::Comment | Tk::VersionedComment))
+}
+
+fn probes_function(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    let Some(call) = next_meaningful(toks, idx) else {
+        return false;
+    };
+    toks[call].kind == Tk::DangerFn
+        && literal_operand_before(toks, idx)
+        && calls_with_arguments(input, &toks[call])
+        && call_end(toks, call)
+            .and_then(|end| toks.get(end))
+            .is_some_and(|t| t.kind == Tk::Cmp)
+}
+
+fn calls_database_package(input: &[u8], toks: &[Token]) -> bool {
+    toks.iter().any(|t| {
+        if t.kind != Tk::Word {
+            return false;
+        }
+        let name = &input[t.start as usize..t.end as usize];
+        let member = input.get(t.end as usize) == Some(&b'.');
+        let package = [b"dbms_".as_slice(), b"utl_", b"ctxsys"]
+            .iter()
+            .any(|p| name.len() >= p.len() && name[..p.len()].eq_ignore_ascii_case(p));
+        (member && package)
+            || [b"xp_cmdshell".as_slice(), b"xp_dirtree", b"xp_regread"]
+                .iter()
+                .any(|p| name.eq_ignore_ascii_case(p))
+    })
+}
+
+fn opens_stacked_condition(input: &[u8], toks: &[Token], idx: usize) -> bool {
+    slice_eq_ic(input, &toks[idx], b"if")
+        && toks.get(idx + 1).is_some_and(|t| t.kind == Tk::LParen)
+        && compares_numbers(toks, idx)
 }
 
 fn has_hard_sql_structure(
@@ -989,7 +1135,10 @@ fn union_select_adjacent(input: &[u8], toks: &[Token], union_idx: usize) -> bool
                 continue
             }
             Tk::Keyword if slice_eq_ic(input, t, b"select") => {
-                return select_has_sql_projection(input, &toks[k..]);
+                return select_has_sql_projection(input, &toks[k..])
+                    || next_index(toks, k).is_some_and(|j| {
+                        toks[j].kind == Tk::Word && calls_with_arguments(input, &toks[j])
+                    });
             }
             _ => return false,
         }
@@ -1059,6 +1208,9 @@ fn stacked_query(input: &[u8], toks: &[Token]) -> bool {
                 return true;
             }
             continue;
+        }
+        if head.kind == Tk::Word && opens_stacked_condition(input, toks, k) {
+            return true;
         }
         if head.kind != Tk::Keyword || !is_statement_keyword(input, &head) {
             continue;
@@ -1154,6 +1306,12 @@ fn select_has_sql_projection(input: &[u8], toks: &[Token]) -> bool {
         _ => {}
     }
     let column_head = matches!(first.kind, Tk::Word | Tk::Keyword | Tk::Union);
+    let concatenated = toks
+        .get(idx + 1)
+        .is_some_and(|t| &input[t.start as usize..t.end as usize] == b"||");
+    if first.kind == Tk::Word && concatenated {
+        return follows_with_keyword(input, toks, idx, b"from");
+    }
     for t in &toks[idx + 1..] {
         match t.kind {
             Tk::Comment | Tk::VersionedComment | Tk::LParen | Tk::RParen => {}

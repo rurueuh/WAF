@@ -72,6 +72,7 @@ const SENSITIVE_TARGETS: &[&[&[u8]]] = &[
     &[b"proc", b"self", b"cmdline"],
     &[b"windows", b"win.ini"],
     &[b"boot.ini"],
+    &[b"ntuser.dat"],
 ];
 
 #[derive(Clone)]

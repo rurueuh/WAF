@@ -76,3 +76,39 @@ rule "sqli-referer" {
         score 10
     }
 }
+
+rule "sqli-path" {
+    id 942600
+    phase uri
+    severity critical
+    msg "SQL injection in the request path"
+    tags ["sqli", "owasp-a03"]
+    when sqli(url_decode2(path)) {
+        block
+        score 10
+    }
+}
+
+rule "sqli-double-encoded" {
+    id 942610
+    phase uri
+    severity critical
+    msg "SQL injection encoded twice in query arguments"
+    tags ["sqli", "owasp-a03"]
+    when param_values(query) matches /%[2-7][0-9A-Fa-f]/ and sqli(url_decode(param_values(query))) {
+        block
+        score 10
+    }
+}
+
+rule "sqli-double-encoded-body" {
+    id 942611
+    phase body
+    severity critical
+    msg "SQL injection encoded twice in request body"
+    tags ["sqli", "owasp-a03"]
+    when (param_values(body) matches /%[2-7][0-9A-Fa-f]/ and sqli(url_decode(param_values(body)))) or (json_values(body) matches /%[2-7][0-9A-Fa-f]/ and sqli(url_decode(json_values(body)))) or (multipart_values(body) matches /%[2-7][0-9A-Fa-f]/ and sqli(url_decode(multipart_values(body)))) {
+        block
+        score 10
+    }
+}

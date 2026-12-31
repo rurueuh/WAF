@@ -1,7 +1,7 @@
 use crate::decode::contains_encoded_traversal;
 use crate::normalize::{analyze_path, is_sensitive_target};
 use crate::Detection;
-use memchr::memchr;
+use memchr::{memchr, memmem};
 
 pub fn detect(input: &[u8]) -> Detection {
     let analysis = analyze_path(input);
@@ -30,6 +30,11 @@ pub fn detect(input: &[u8]) -> Detection {
         }
     }
 
+    if has_overlong_traversal(input) {
+        confidence += 60;
+        signature = "traversal/overlong";
+    }
+
     if is_sensitive_target(input) {
         confidence += 55;
         signature = "traversal/sensitive-target";
@@ -45,6 +50,16 @@ pub fn detect(input: &[u8]) -> Detection {
         signature: if confidence == 0 { "" } else { signature },
     }
 }
+
+fn has_overlong_traversal(input: &[u8]) -> bool {
+    memmem::find_iter(input, OVERLONG_DOTS).any(|at| {
+        let rest = &input[at + OVERLONG_DOTS.len()..];
+        rest.starts_with(OVERLONG_SLASH) || matches!(rest.first(), Some(b'/' | b'\\'))
+    })
+}
+
+const OVERLONG_DOTS: &[u8] = b"\xC0\xAE\xC0\xAE";
+const OVERLONG_SLASH: &[u8] = b"\xC0\xAF";
 
 fn has_traversal_sequence(input: &[u8]) -> bool {
     let n = input.len();

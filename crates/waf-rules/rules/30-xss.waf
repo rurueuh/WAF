@@ -6,7 +6,7 @@ rule "xss-query" {
     severity critical
     msg "Cross-site scripting detected in query arguments"
     tags ["xss", "owasp-a03"]
-    when xss(html_decode(url_decode(query))) {
+    when xss(html_decode(url_decode2(query))) {
         block
         score 10
     }
@@ -18,7 +18,7 @@ rule "xss-body" {
     severity critical
     msg "Cross-site scripting detected in request body"
     tags ["xss", "owasp-a03"]
-    when xss(html_decode(form_decode(body))) {
+    when xss(html_decode(url_decode(form_decode(body)))) {
         block
         score 10
     }
@@ -30,7 +30,7 @@ rule "xss-json-body" {
     severity critical
     msg "Cross-site scripting detected in a JSON body value"
     tags ["xss", "owasp-a03", "json"]
-    when xss(html_decode(json_values(body))) {
+    when xss(html_decode(url_decode(json_values(body)))) {
         block
         score 10
     }
@@ -42,7 +42,7 @@ rule "xss-multipart-field" {
     severity critical
     msg "Cross-site scripting detected in a multipart form field"
     tags ["xss", "owasp-a03", "multipart"]
-    when xss(html_decode(multipart_values(body))) {
+    when xss(html_decode(url_decode(multipart_values(body)))) {
         block
         score 10
     }
@@ -79,6 +79,18 @@ rule "xss-referer" {
     msg "Cross-site scripting in the Referer header"
     tags ["xss", "owasp-a03", "headers"]
     when xss(html_decode(url_decode(header("referer")))) {
+        block
+        score 10
+    }
+}
+
+rule "xss-path" {
+    id 941110
+    phase uri
+    severity high
+    msg "Cross-site scripting in the request path"
+    tags ["xss", "owasp-a03"]
+    when xss(html_decode(url_decode2(path))) {
         block
         score 10
     }

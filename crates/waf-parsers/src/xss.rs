@@ -1,5 +1,5 @@
 use crate::Detection;
-use memchr::memchr;
+use memchr::{memchr, memchr2_iter};
 
 pub fn detect(input: &[u8]) -> Detection {
     let mut confidence: u32 = 0;
@@ -22,15 +22,18 @@ pub fn detect(input: &[u8]) -> Detection {
         }
     }
 
-    if has_event_handler(input) {
-        confidence += 45;
-        if confidence == 45 {
-            signature = "xss/event-handler";
+    match event_handler(input) {
+        Handler::None => {}
+        found => {
+            if confidence == 0 {
+                signature = "xss/event-handler";
+            }
+            confidence += if found == Handler::Call { 60 } else { 45 };
         }
     }
 
     for (needle, weight, sig) in SCHEMES {
-        if find_url_ci(input, needle) {
+        if find_url_ci(input, needle) && !(*needle == SCRIPT_SCHEME && scheme_is_prose(input)) {
             confidence += *weight;
             signature = sig;
         }
@@ -47,6 +50,13 @@ pub fn detect(input: &[u8]) -> Detection {
         if confidence <= 40 {
             signature = "xss/js-sink";
         }
+    }
+
+    if let Some((weight, sig)) = script_call(input) {
+        if confidence < 50 {
+            signature = sig;
+        }
+        confidence += weight;
     }
 
     let confidence = confidence.min(100) as u8;
@@ -123,7 +133,7 @@ fn tag_signature(name: &[u8]) -> &'static str {
 }
 
 fn attr_is_dangerous(body: &[u8]) -> bool {
-    has_event_handler(body)
+    event_handler(body) != Handler::None
         || find_url_ci(body, b"javascript:")
         || find_url_ci(body, b"vbscript:")
         || find_ci(body, b"srcdoc").is_some()
@@ -132,8 +142,16 @@ fn attr_is_dangerous(body: &[u8]) -> bool {
         || find_ci(body, b"expression(").is_some()
 }
 
-fn has_event_handler(input: &[u8]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handler {
+    None,
+    Attribute,
+    Call,
+}
+
+fn event_handler(input: &[u8]) -> Handler {
     let n = input.len();
+    let mut found = Handler::None;
     let mut i = 0;
     while i + 3 < n {
         let boundary = i == 0 || !input[i - 1].is_ascii_alphanumeric();
@@ -149,13 +167,165 @@ fn has_event_handler(input: &[u8]) -> bool {
                     j += 1;
                 }
                 if j < n && input[j] == b'=' {
-                    return true;
+                    if is_known_event(&input[i + 2..i + 2 + alpha]) && value_calls(&input[j + 1..])
+                    {
+                        return Handler::Call;
+                    }
+                    found = Handler::Attribute;
                 }
             }
         }
         i += 1;
     }
-    false
+    found
+}
+
+fn is_known_event(name: &[u8]) -> bool {
+    EVENTS
+        .iter()
+        .any(|e| name.len() >= e.len() && name[..e.len()].eq_ignore_ascii_case(e))
+}
+
+fn value_calls(value: &[u8]) -> bool {
+    value
+        .iter()
+        .take(HANDLER_REACH)
+        .take_while(|b| !matches!(b, b'&' | b'>'))
+        .any(|b| matches!(b, b'(' | b'`'))
+}
+
+fn scheme_is_prose(input: &[u8]) -> bool {
+    let Some(first) = find_ci(input, SCRIPT_SCHEME) else {
+        return false;
+    };
+    let rest = &input[first + SCRIPT_SCHEME.len()..];
+    let code = rest
+        .iter()
+        .any(|b| matches!(b, b'`' | b'=' | b'{' | b'$' | b'[' | b'\\'))
+        || rest
+            .windows(2)
+            .any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_') || w == b"()");
+    if code {
+        return false;
+    }
+    let mut from = first;
+    while let Some(at) = find_ci(&input[from..], SCRIPT_SCHEME) {
+        from += at + SCRIPT_SCHEME.len();
+        if input.get(from) != Some(&b' ') {
+            return false;
+        }
+    }
+    true
+}
+
+fn script_call(input: &[u8]) -> Option<(u32, &'static str)> {
+    let breakouts = quote_breakouts(input);
+    let mut best: Option<(u32, &'static str)> = None;
+    let mut i = 0;
+    while i < input.len() {
+        let starts = is_name_byte(input[i]) && (i == 0 || !is_name_byte(input[i - 1]));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < input.len() && is_name_byte(input[end]) {
+            end += 1;
+        }
+        let name = &input[i..end];
+        let rest = &input[end..];
+        if name.eq_ignore_ascii_case(b"document") && reads_cookie(rest) {
+            return Some((60, "xss/cookie-access"));
+        }
+        if CALLABLE.iter().any(|c| name.eq_ignore_ascii_case(c)) {
+            if calls_indirectly(input, i, rest) {
+                return Some((60, "xss/indirect-call"));
+            }
+            if rest.first() == Some(&b'(') {
+                if name.eq_ignore_ascii_case(b"eval") && decodes_text(rest) {
+                    return Some((60, "xss/decoded-script"));
+                }
+                if breakouts.reach(i) {
+                    best = Some((40, "xss/quote-breakout"));
+                }
+            }
+        }
+        i = end;
+    }
+    best
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+fn calls_indirectly(input: &[u8], start: usize, rest: &[u8]) -> bool {
+    let before = start.checked_sub(1).map(|p| input[p]);
+    if INDIRECT.iter().any(|form| rest.starts_with(form)) {
+        return true;
+    }
+    if before == Some(b'(') && rest.starts_with(b")(") {
+        return true;
+    }
+    before != Some(b'`')
+        && rest.first() == Some(&b'`')
+        && rest
+            .get(1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'$')
+        && memchr(b'`', &rest[1..rest.len().min(HANDLER_REACH)]).is_some()
+}
+
+fn reads_cookie(rest: &[u8]) -> bool {
+    let mut inner = rest.iter().filter(|b| **b > b' ');
+    inner.next() == Some(&b'[')
+        && matches!(inner.next(), Some(b'\'' | b'"' | b'`'))
+        && b"cookie"
+            .iter()
+            .all(|want| inner.next().is_some_and(|b| b.eq_ignore_ascii_case(want)))
+}
+
+fn decodes_text(rest: &[u8]) -> bool {
+    let near = &rest[..rest.len().min(HANDLER_REACH)];
+    find_ci(near, b"atob(").is_some() || find_ci(near, b"fromcharcode").is_some()
+}
+
+struct Breakouts([usize; 4], usize);
+
+impl Breakouts {
+    fn reach(&self, call: usize) -> bool {
+        self.0[..self.1.min(self.0.len())]
+            .iter()
+            .any(|at| *at < call && call - at <= BREAKOUT_REACH)
+    }
+}
+
+fn quote_breakouts(input: &[u8]) -> Breakouts {
+    let mut found = Breakouts([0; 4], 0);
+    let mut open = [false; 2];
+    let json = matches!(input.iter().find(|b| **b > b' '), Some(b'{' | b'['));
+    for at in memchr2_iter(b'\'', b'"', input) {
+        if json && at > 0 && input[at - 1] == b'\\' {
+            continue;
+        }
+        let side = usize::from(input[at] == b'"');
+        if !open[side] && leaves_quote(&input[at + 1..]) {
+            found.0[found.1 % 4] = at;
+            found.1 += 1;
+        }
+        open[side] = !open[side];
+    }
+    found
+}
+
+fn leaves_quote(rest: &[u8]) -> bool {
+    match rest {
+        [b'-', b' ', ..] => false,
+        [first, ..] => matches!(
+            first,
+            b'-' | b'+' | b'*' | b'/' | b'|' | b'&' | b'^' | b';' | b',' | b')' | b'}' | b']'
+        ),
+        [] => false,
+    }
 }
 
 fn find_url_ci(hay: &[u8], needle: &[u8]) -> bool {
@@ -200,8 +370,82 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+const SCRIPT_SCHEME: &[u8] = b"javascript:";
+const HANDLER_REACH: usize = 96;
+const BREAKOUT_REACH: usize = 48;
+
+const CALLABLE: &[&[u8]] = &[
+    b"alert",
+    b"prompt",
+    b"confirm",
+    b"eval",
+    b"settimeout",
+    b"setinterval",
+];
+
+const INDIRECT: &[&[u8]] = &[b"?.(", b".call(", b".apply(", b".bind("];
+
+const EVENTS: &[&[u8]] = &[
+    b"abort",
+    b"after",
+    b"animation",
+    b"auxclick",
+    b"before",
+    b"begin",
+    b"blur",
+    b"canplay",
+    b"change",
+    b"click",
+    b"close",
+    b"contextmenu",
+    b"copy",
+    b"cut",
+    b"dblclick",
+    b"drag",
+    b"drop",
+    b"end",
+    b"error",
+    b"focus",
+    b"fullscreen",
+    b"gotpointer",
+    b"hashchange",
+    b"input",
+    b"invalid",
+    b"key",
+    b"load",
+    b"lostpointer",
+    b"message",
+    b"mouse",
+    b"page",
+    b"paste",
+    b"play",
+    b"pointer",
+    b"popstate",
+    b"progress",
+    b"repeat",
+    b"reset",
+    b"resize",
+    b"scroll",
+    b"search",
+    b"seek",
+    b"select",
+    b"show",
+    b"start",
+    b"submit",
+    b"timeupdate",
+    b"toggle",
+    b"touch",
+    b"transition",
+    b"unhandledrejection",
+    b"unload",
+    b"volumechange",
+    b"waiting",
+    b"webkit",
+    b"wheel",
+];
+
 const SCHEMES: &[(&[u8], u32, &str)] = &[
-    (b"javascript:", 50, "xss/javascript-uri"),
+    (SCRIPT_SCHEME, 50, "xss/javascript-uri"),
     (b"vbscript:", 50, "xss/vbscript-uri"),
     (b"data:text/html", 45, "xss/data-uri"),
     (b"data:application/x", 30, "xss/data-uri"),

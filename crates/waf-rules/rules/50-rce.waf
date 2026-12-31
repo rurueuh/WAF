@@ -7,7 +7,7 @@ rule "shell-injection" {
     severity critical
     msg "OS command injection pattern in query"
     tags ["rce", "owasp-a03"]
-    when lower(param_values(query)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+    when lower(param_values(query)) matches /([;|`]|&&)\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|zsh|powershell|cmd(\.exe)?|chmod|chown|rm|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(cat|bash|sh|dash|python[23]?|perl|php|ping)(\s+['"]?([\/~.$*<-]|[\w-]+\.\w)|<)|[;|&]\s*set\s+\/a\b|\$\{?ifs\b|\$\(\s*(printf|echo|getent|base64|printenv|hostname|nslookup|dig|sleep|rev|python[23]?|perl|php|powershell)(\s|<|\$ifs)|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
         block
         score 10
     }
@@ -19,7 +19,7 @@ rule "shell-injection-body" {
     severity critical
     msg "OS command injection pattern in a form body value"
     tags ["rce", "owasp-a03"]
-    when lower(param_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+    when lower(param_values(body)) matches /([;|`]|&&)\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|zsh|powershell|cmd(\.exe)?|chmod|chown|rm|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(cat|bash|sh|dash|python[23]?|perl|php|ping)(\s+['"]?([\/~.$*<-]|[\w-]+\.\w)|<)|[;|&]\s*set\s+\/a\b|\$\{?ifs\b|\$\(\s*(printf|echo|getent|base64|printenv|hostname|nslookup|dig|sleep|rev|python[23]?|perl|php|powershell)(\s|<|\$ifs)|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
         block
         score 10
     }
@@ -31,7 +31,7 @@ rule "shell-injection-json" {
     severity critical
     msg "OS command injection pattern in a JSON body value"
     tags ["rce", "owasp-a03", "json"]
-    when lower(json_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+    when lower(json_values(body)) matches /([;|`]|&&)\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|zsh|powershell|cmd(\.exe)?|chmod|chown|rm|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(cat|bash|sh|dash|python[23]?|perl|php|ping)(\s+['"]?([\/~.$*<-]|[\w-]+\.\w)|<)|[;|&]\s*set\s+\/a\b|\$\{?ifs\b|\$\(\s*(printf|echo|getent|base64|printenv|hostname|nslookup|dig|sleep|rev|python[23]?|perl|php|powershell)(\s|<|\$ifs)|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
         block
         score 10
     }
@@ -43,7 +43,7 @@ rule "shell-injection-multipart" {
     severity critical
     msg "OS command injection pattern in a multipart form field"
     tags ["rce", "owasp-a03", "multipart"]
-    when lower(multipart_values(body)) matches /[;|&`]\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup)\b|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
+    when lower(multipart_values(body)) matches /([;|`]|&&)\s*(cat|ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(ls|id|whoami|uname|pwd|curl|wget|nc|ncat|netcat|zsh|powershell|cmd(\.exe)?|chmod|chown|rm|nslookup|getent|printenv|ifconfig|ipconfig)\b|&\s*(cat|bash|sh|dash|python[23]?|perl|php|ping)(\s+['"]?([\/~.$*<-]|[\w-]+\.\w)|<)|[;|&]\s*set\s+\/a\b|\$\{?ifs\b|\$\(\s*(printf|echo|getent|base64|printenv|hostname|nslookup|dig|sleep|rev|python[23]?|perl|php|powershell)(\s|<|\$ifs)|\$\((cat|ls|id|whoami|uname|curl|wget|nc|bash|sh)\b/ {
         block
         score 10
     }
@@ -56,6 +56,66 @@ rule "node-rce-gadget" {
     msg "Node.js command execution gadget in request body"
     tags ["rce", "owasp-a03"]
     when lower(body) matches /process\s*\.\s*mainmodule|require\s*\(\s*["'`]child_process["'`]\s*\)|child_process["'`]\s*\)\s*\.\s*(exec|execsync|spawn|spawnsync|execfile)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "shell-injection-path" {
+    id 932110
+    phase uri
+    severity critical
+    msg "OS command injection pattern in the request path"
+    tags ["rce", "owasp-a03"]
+    when lower(url_decode2(path)) matches /[;|&`]\s*(cat|ls|id|curl|wget|nc|ncat|netcat|bash|sh|zsh|dash|python[23]?|perl|php|powershell|cmd(\.exe)?|chmod|chown|rm|ping|nslookup|getent)\s+['"]?[\/~.$*-]|`\s*(id|whoami|uname|ls|pwd|hostname)\s*`|\$\{?ifs\b/ {
+        block
+        score 10
+    }
+}
+
+rule "server-side-include" {
+    id 932210
+    phase body
+    severity critical
+    msg "Server-side include directive"
+    tags ["rce", "owasp-a03"]
+    when lower(url_decode2(uri)) matches /<!--\s*#\s*(exec|include|echo|config|set|printenv|flastmod|fsize)\b/ or lower(form_decode(body)) matches /<!--\s*#\s*(exec|include|echo|config|set|printenv|flastmod|fsize)\b/ {
+        block
+        score 10
+    }
+}
+
+rule "unsafe-object" {
+    id 932220
+    phase body
+    severity critical
+    msg "Object or script that a server-side parser would run"
+    tags ["rce", "deserialization", "owasp-a08"]
+    when lower(url_decode2(query)) matches /!!(python\/|javax?\.[a-z]|com\.sun\.)|!ruby\/|server\.scripttimeout\s*=/ or lower(form_decode(body)) matches /!!(python\/|javax?\.[a-z]|com\.sun\.)|!ruby\/|server\.scripttimeout\s*=/ {
+        block
+        score 10
+    }
+}
+
+rule "shell-function-header" {
+    id 932230
+    phase headers
+    severity critical
+    msg "Shell function definition in a header (Shellshock)"
+    tags ["rce", "owasp-a03"]
+    when headers matches /^\s*\(\s*\)\s*\{/ {
+        block
+        score 10
+    }
+}
+
+rule "script-code-path" {
+    id 932240
+    phase uri
+    severity critical
+    msg "JavaScript code in the request path, sent to development servers"
+    tags ["rce", "owasp-a03"]
+    when lower(url_decode2(path)) matches /`\s*\)\s*;|\bimport\.meta\.\w+\s*\(|\bglobalthis\s*[.,;\[]/ {
         block
         score 10
     }

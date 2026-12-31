@@ -6,7 +6,7 @@ rule "scanner-user-agent" {
     severity high
     msg "Known security scanner in User-Agent"
     tags ["reputation", "scanner"]
-    when any_of(lower(user_agent), ["sqlmap", "nikto", "nmap", "masscan", "acunetix", "nessus", "dirbuster", "wpscan", "havij", "netsparker"]) {
+    when any_of(lower(user_agent), ["sqlmap", "nikto", "nmap", "masscan", "acunetix", "nessus", "dirbuster", "wpscan", "havij", "netsparker", "nuclei", "projectdiscovery", "openvas", "fuzz faster", "ffuf", "wfuzz", "gobuster", "feroxbuster", "dirsearch", "arachni", "w3af", "commix", "dalfox", ".nasl", "burpcollaborator", "interact.sh"]) {
         block
     }
 }

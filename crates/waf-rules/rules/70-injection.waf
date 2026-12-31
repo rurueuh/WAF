@@ -103,7 +103,7 @@ rule "xxe" {
     severity critical
     msg "XML external entity or DOCTYPE declaration in request body"
     tags ["xxe", "owasp-a05"]
-    when lower(remove_nulls(body)) matches /<!entity|<!doctype[^>]*(\[|\bsystem\b|\bpublic\b)|<xi:include\b|xmlns:xi\s*=/ {
+    when lower(remove_nulls(body)) matches /<!entity|<!doctype[^>]*(\[|\bsystem\b|\bpublic\b)|<xi:include\b|xmlns:xi\s*=|<\?xml[^>]*encoding\s*=\s*["']\s*utf-7/ {
         block
         score 10
     }
@@ -115,7 +115,7 @@ rule "crlf-injection" {
     severity high
     msg "CRLF header injection in the request URL"
     tags ["protocol", "owasp-a03"]
-    when url_decode(query) matches /[\r\n]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ or url_decode(path) matches /[\r\n]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ {
+    when url_decode2(query) matches /[\r\n\u{560A}\u{560D}]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ or url_decode2(path) matches /[\r\n\u{560A}\u{560D}]\s*[A-Za-z][A-Za-z0-9-]*\s*:/ {
         block
         score 8
     }
@@ -162,7 +162,7 @@ rule "prototype-pollution-query" {
     severity critical
     msg "JavaScript prototype pollution key in query"
     tags ["prototype-pollution", "owasp-a03"]
-    when lower(url_decode2(query)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ {
+    when lower(url_decode2(query)) matches /__proto__|constructor\s*["']?\s*(\]\s*\[|\[|\.)\s*["']?\s*prototype/ or lower(url_decode2(path)) contains "__proto__" {
         block
         score 10
     }
@@ -189,5 +189,53 @@ rule "rsc-flight-exploit" {
     when (lower(body) contains "resolved_model" or lower(json_unescape(body)) contains "resolved_model") and (header("next-action") != "" or lower(body) contains "_response" or lower(body) contains "$@0" or lower(json_unescape(body)) contains "_response" or lower(json_unescape(body)) contains "$@0") {
         block
         score 10
+    }
+}
+
+rule "nosql-script" {
+    id 942810
+    phase body
+    severity critical
+    msg "NoSQL query or script in a parameter"
+    tags ["nosql", "owasp-a03"]
+    when lower(url_decode2(uri)) matches /\bdb\.\w+\.(insert|find|update|remove|delete|drop|aggregate|count)\w*\s*\(|\bdo\s*\{[^}]*new\s+date\b[^}]*\}\s*while\s*\(|['"]\s*(&&|\|\|)\s*this\.\w/ or lower(form_decode(body)) matches /\bdb\.\w+\.(insert|find|update|remove|delete|drop|aggregate|count)\w*\s*\(|\bdo\s*\{[^}]*new\s+date\b[^}]*\}\s*while\s*\(|['"]\s*(&&|\|\|)\s*this\.\w/ {
+        block
+        score 10
+    }
+}
+
+rule "mail-command" {
+    id 921110
+    phase uri
+    severity high
+    msg "Mail server command injection in the request URL"
+    tags ["mail", "owasp-a03"]
+    when url_decode2(uri) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
+        block
+        score 8
+    }
+}
+
+rule "mail-command-body" {
+    id 921111
+    phase body
+    severity high
+    msg "Mail server command injection in a form value"
+    tags ["mail", "owasp-a03"]
+    when param_values(body) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ or multipart_values(body) matches /[\r\n]\s*(((?i:rcpt to|mail from)\s*:)|QUIT\s*[\r\n]|[A-Z]\d{2,4} (CAPABILITY\b|LOGOUT\b|FETCH \d|SEARCH ALL\b|SELECT INBOX\b|LIST "))/ {
+        block
+        score 8
+    }
+}
+
+rule "template-injection-path" {
+    id 941302
+    phase uri
+    severity high
+    msg "Server-side template injection expression in the request path"
+    tags ["ssti", "owasp-a03"]
+    when url_decode2(path) matches /\{\{[^}]*[*(\[][^}]*\}\}|[$#]\{[^}]*(\d\s*\*\s*\d|\(\s*["'])[^}]*\}|<#assign\b/ {
+        block
+        score 8
     }
 }

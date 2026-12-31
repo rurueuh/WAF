@@ -16,9 +16,9 @@ make a difference, and the highest result is kept.
 | Part | Finds |
 |---|---|
 | `union` | `UNION SELECT` |
-| `tautology` | conditions that are always true (`' OR '1'='1`), and quotes closed before a comment |
+| `tautology` | conditions that are always true (`' OR '1'='1`), quotes closed before a comment, and a query used as a value (`= (SELECT COUNT(*) ...`) |
 | `stacked` | a second query after `;` |
-| `function` | dangerous functions such as `load_file(` |
+| `function` | dangerous functions such as `load_file(`, and database packages such as `DBMS_PIPE` |
 | `comment` | MySQL comments that run as code (`/*! */`) |
 | `timing` | `SLEEP`, `BENCHMARK`, `WAITFOR` |
 | `outfile` | `INTO OUTFILE`, `INTO DUMPFILE` |
@@ -29,7 +29,8 @@ Known miss: a value that is only a column name (`?id=id`).
 ## xss
 
 Looks for HTML tags that can run code, event attributes such as `onerror=`, `javascript:` addresses, and calls such
-as `alert(` or `document.cookie`. A harmless tag alone is not enough.
+as `alert(` or `document.cookie`. A call counts more when it leaves a quoted text (`'-alert(1)`) or is written in an
+unusual way (`alert.call(`). A harmless tag alone is not enough, and `JavaScript: the basics` passes.
 
 It does not run or parse JavaScript, so well hidden code can pass.
 
@@ -54,7 +55,7 @@ Use it on parameters, not on the address of the request itself.
 
 ## ldap
 
-Finds values that close an LDAP filter and open another one, such as `*)(uid=*`. Phone numbers and formulas
+Finds values that close an LDAP filter and open another one, such as `*)(uid=*`, and matching rules (`:2.5.13.18:=`). Phone numbers and formulas
 with parentheses pass.
 
 ## nosql

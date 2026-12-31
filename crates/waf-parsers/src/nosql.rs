@@ -34,7 +34,8 @@ pub fn detect(input: &[u8]) -> Detection {
 
     for p in memchr_iter(b'$', input) {
         let prev = if p == 0 { b'[' } else { input[p - 1] };
-        if !matches!(prev, b'[' | b'"' | b'\'' | b'{') {
+        let key = matches!(prev, b'[' | b'"' | b'\'' | b'{');
+        if !key && !matches!(last_visible(&input[..p]), Some(b',' | b'{')) {
             continue;
         }
         let mut end = p + 1;
@@ -47,6 +48,10 @@ pub fn detect(input: &[u8]) -> Detection {
         }
         let next = input.get(end).copied().unwrap_or(b' ');
         if !matches!(next, b']' | b'"' | b'\'' | b':' | b' ' | b'=' | b'%') {
+            continue;
+        }
+        let in_object = last_visible(&input[..p]) == Some(b'{');
+        if !key && !starts_operator_value(&input[end..], in_object) {
             continue;
         }
         if JS_OPERATORS.iter().any(|o| name.eq_ignore_ascii_case(o)) {
@@ -79,6 +84,16 @@ pub fn detect(input: &[u8]) -> Detection {
         confidence,
         signature: if confidence == 0 { "" } else { signature },
     }
+}
+
+fn last_visible(input: &[u8]) -> Option<u8> {
+    input.iter().rev().copied().find(|b| *b > b' ')
+}
+
+fn starts_operator_value(input: &[u8], in_object: bool) -> bool {
+    let mut visible = input.iter().copied().filter(|b| *b > b' ');
+    visible.next() == Some(b':')
+        && (in_object || matches!(visible.next(), Some(b'{' | b'[' | b'\'' | b'"' | b'/')))
 }
 
 #[inline]

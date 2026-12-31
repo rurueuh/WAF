@@ -1,8 +1,14 @@
 use crate::Detection;
-use memchr::memchr;
+use memchr::{memchr, memmem};
 
 pub fn detect(input: &[u8]) -> Detection {
     if memchr(b'(', input).is_none() && memchr(b')', input).is_none() {
+        if has_matching_rule(input) {
+            return Detection {
+                confidence: 60,
+                signature: "ldap/matching-rule",
+            };
+        }
         return Detection::NONE;
     }
     let mut confidence: u32 = 0;
@@ -75,11 +81,32 @@ pub fn detect(input: &[u8]) -> Detection {
         confidence += 20;
     }
 
+    if has_matching_rule(input) {
+        confidence += 60;
+        signature = "ldap/matching-rule";
+    }
+
     let confidence = confidence.min(100) as u8;
     Detection {
         confidence,
         signature: if confidence == 0 { "" } else { signature },
     }
+}
+
+fn has_matching_rule(input: &[u8]) -> bool {
+    memmem::find_iter(input, b":=").any(|end| {
+        let oid = input[..end]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_digit() || **b == b'.')
+            .count();
+        let start = end - oid;
+        let dots = input[start..end].iter().filter(|b| **b == b'.').count();
+        dots >= 3
+            && start >= 2
+            && input[start - 1] == b':'
+            && input[start - 2].is_ascii_alphanumeric()
+    })
 }
 
 #[inline]

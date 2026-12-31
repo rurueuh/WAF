@@ -59,3 +59,15 @@ rule "path-traversal-multipart" {
         score 8
     }
 }
+
+rule "system-file-query" {
+    id 930110
+    phase uri
+    severity high
+    msg "Path of a system, log or server configuration file in query arguments"
+    tags ["lfi", "owasp-a01"]
+    when lower(url_decode(param_values(query))) matches /^(file:\/*)?\/+(etc|proc|root|var\/(log|adm|spool|lib\/mysql)|usr\/local\/(etc|apache2?|httpd|php[0-9]?|cpanel|nginx))\/+[^\/]|\/(php\.ini|httpd\.conf|apache2\.conf|nginx\.conf|my\.cnf|sshd_config)(%00|$)/ {
+        block
+        score 8
+    }
+}
